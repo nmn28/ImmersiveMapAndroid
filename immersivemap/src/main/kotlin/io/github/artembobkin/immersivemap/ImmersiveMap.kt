@@ -52,6 +52,8 @@ class ImmersiveMapState internal constructor() {
     private var pendingTileAddresses: Pair<String, Int>? = null
     private var pendingTerrainSource: Pair<String, Int>? = null
     private var pendingGroundReliefEnabled: Boolean? = null
+    private var pendingModelArchiveUrl: String? = null
+    private var hasPendingModelArchive = false
     private val pendingSkinnedModels = LinkedHashMap<String, PendingSkinnedModel>()
 
     /** Whether a label command is kept: null is itself a command, leaving the labels to the file. */
@@ -150,6 +152,20 @@ class ImmersiveMapState internal constructor() {
     }
 
     /**
+     * Configures the PMTiles 3D model archive URL (HTTP(S) or `file://`), or null to disable.
+     * Applied on engine creation if called before the view/surface is ready, or immediately if live.
+     */
+    fun setModelArchive(url: String?) {
+        val current = view
+        if (current == null) {
+            pendingModelArchiveUrl = url
+            hasPendingModelArchive = true
+        } else {
+            current.setModelArchive(url)
+        }
+    }
+
+    /**
      * Bilinearly samples terrain elevation in metres at `(longitude, latitude)`
      * from the finest loaded relief tile, or null if no relief tile covers the point yet.
      */
@@ -233,6 +249,11 @@ class ImmersiveMapState internal constructor() {
         pendingGroundReliefEnabled = null
         if (reliefEnabled != null && (terrain == null || !reliefEnabled)) {
             view.setGroundReliefEnabled(reliefEnabled)
+        }
+        if (hasPendingModelArchive) {
+            view.setModelArchive(pendingModelArchiveUrl)
+            hasPendingModelArchive = false
+            pendingModelArchiveUrl = null
         }
         pendingCamera?.let { view.setCameraPosition(it[0], it[1], it[2], it[3], it[4]) }
         pendingCamera = null

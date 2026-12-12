@@ -444,6 +444,16 @@ impl ImmersiveMapEngine {
     pub fn remove_skinned_model(&self, id: String) -> bool {
         self.engine().remove_skinned_model(&id)
     }
+
+    /// Configures the PMTiles 3D model archive URL (HTTP(S) or `file://`), or `None` to disable.
+    pub fn set_model_archive(&self, url: Option<String>) {
+        self.engine().set_model_archive(url);
+    }
+
+    /// Number of 3D model tiles drawn in the most recent frame.
+    pub fn model_tile_drawn_count(&self) -> u32 {
+        self.engine().model_tile_drawn_count() as u32
+    }
 }
 
 impl ImmersiveMapEngine {

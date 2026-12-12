@@ -137,6 +137,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private var tileAddresses: TileSourceConfig? = null
     private var terrainSource: TileSourceConfig? = null
     private var groundReliefEnabled: Boolean? = null
+    private var modelArchiveUrl: String? = null
+    private var hasModelArchiveOverride = false
     private val pendingSkinnedModels = LinkedHashMap<String, PendingSkinnedModel>()
 
     /** Last seen ground relief revision. Render thread only. */
@@ -319,6 +321,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         if (reliefEnabled != null && (terrainConfig == null || !reliefEnabled)) {
             made.setGroundReliefEnabled(reliefEnabled)
         }
+        if (hasModelArchiveOverride) {
+            made.setModelArchive(modelArchiveUrl)
+        }
         lastReliefRevision = made.reliefRevision()
         pendingCamera?.let { camera ->
             made.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
@@ -483,6 +488,19 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         render.post {
             groundReliefEnabled = enabled
             engine?.setGroundReliefEnabled(enabled)
+        }
+        requestFrame()
+    }
+
+    /**
+     * Configures the PMTiles 3D model archive URL (HTTP(S) or `file://`), or null to disable.
+     * Applied on engine creation if called before the surface is ready, or immediately if live.
+     */
+    fun setModelArchive(url: String?) {
+        render.post {
+            modelArchiveUrl = url
+            hasModelArchiveOverride = true
+            engine?.setModelArchive(url)
         }
         requestFrame()
     }
