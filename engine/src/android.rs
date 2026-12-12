@@ -48,7 +48,7 @@ pub extern "system" fn Java_io_github_artembobkin_immersivemap_NativeWindows_acq
     }
 }
 
-/// Why an engine could not be made, or a style file not taken.
+/// Why an engine could not be made, a style file not taken, or a 3D model not loaded.
 #[derive(Debug, uniffi::Error)]
 pub enum MapEngineError {
     /// The window, the GPU or the device refused: the reason says which.
@@ -56,6 +56,8 @@ pub enum MapEngineError {
     /// The bytes are not a style file the engine draws by: not one at all,
     /// damaged, of another layout, or not whole.
     StyleFile { reason: String },
+    /// A 3D scene model (GLB) could not be parsed or uploaded.
+    SceneModel { reason: String },
 }
 
 impl std::fmt::Display for MapEngineError {
@@ -63,6 +65,7 @@ impl std::fmt::Display for MapEngineError {
         match self {
             Self::Creation { reason } => write!(f, "the engine could not be made: {reason}"),
             Self::StyleFile { reason } => write!(f, "the style file could not be read: {reason}"),
+            Self::SceneModel { reason } => write!(f, "the scene model could not be loaded: {reason}"),
         }
     }
 }
@@ -104,6 +107,8 @@ struct Drawing {
     /// The labels as the style file states them, under the modifiers.
     file_labels: LabelSettings,
     label_modifiers: LabelModifiers,
+    /// Runtime tile address override, preserved across `set_style_file` calls.
+    tile_addresses_override: Option<(String, u8)>,
     _window: NativeWindow,
 }
 
@@ -135,9 +140,29 @@ impl ImmersiveMapEngine {
     /// the images, and the trees of the woods and the parks when
     /// `tree_model` brings the model (the library's
     /// `tree_broadleaf.immtree` asset, from the core's `map-assets`).
-    #[uniffi::constructor]
+    #[uniffi::constructor(default(
+        tile_url_template = None,
+        tile_url_max_zoom = None,
+        terrain_url_template = None,
+        terrain_max_zoom = None,
+    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Option<EngineLabelImages>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
+    pub fn new(
+        window: i64,
+        cache_dir: String,
+        width: i32,
+        height: i32,
+        density: f32,
+        style_file: Vec<u8>,
+        system_language: String,
+        overview_archive: Option<Vec<u8>>,
+        labels: Option<EngineLabelImages>,
+        tree_model: Option<Vec<u8>>,
+        tile_url_template: Option<String>,
+        tile_url_max_zoom: Option<u8>,
+        terrain_url_template: Option<String>,
+        terrain_max_zoom: Option<u8>,
+    ) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -147,7 +172,17 @@ impl ImmersiveMapEngine {
         // Safety: the number is `acquire`'s, with the reference it took, handed over once.
         let window = unsafe { NativeWindow::from_ptr(pointer) };
         // Before anything is made of the window: with no file there is nothing to draw by.
-        let settings = settings_of(&style_file, &system_language)?;
+        let mut settings = settings_of(&style_file, &system_language)?;
+        let mut tile_addresses_override = None;
+        if let Some(template) = tile_url_template {
+            let max_zoom = tile_url_max_zoom.unwrap_or(14);
+            settings = settings.with_tile_addresses(template.clone(), max_zoom);
+            tile_addresses_override = Some((template, max_zoom));
+        }
+        if let Some(template) = terrain_url_template {
+            let max_zoom = terrain_max_zoom.unwrap_or(12);
+            settings = settings.with_terrain_source(template, max_zoom);
+        }
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(descriptor);
@@ -170,7 +205,15 @@ impl ImmersiveMapEngine {
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, label_modifiers: LabelModifiers::default(), _window: window }) }))
+        Ok(Arc::new(Self {
+            drawing: Mutex::new(Drawing {
+                engine,
+                file_labels: settings.labels,
+                label_modifiers: LabelModifiers::default(),
+                tile_addresses_override,
+                _window: window,
+            }),
+        }))
     }
 
     pub fn resize(&self, width: i32, height: i32) {
@@ -276,8 +319,11 @@ impl ImmersiveMapEngine {
     /// the view draws frames while `is_loading` says so. A file that
     /// cannot be read throws and leaves the map as it was.
     pub fn set_style_file(&self, style_file: Vec<u8>, system_language: String) -> Result<(), MapEngineError> {
-        let settings = settings_of(&style_file, &system_language)?;
+        let mut settings = settings_of(&style_file, &system_language)?;
         let mut drawing = self.engine();
+        if let Some((ref template, max_zoom)) = drawing.0.tile_addresses_override {
+            settings = settings.with_tile_addresses(template.clone(), max_zoom);
+        }
         drawing.0.engine.set_settings(&settings);
         let labels = drawing.0.label_modifiers.over(&settings.labels);
         drawing.0.engine.set_label_settings(labels);
@@ -328,6 +374,75 @@ impl ImmersiveMapEngine {
                 false
             }
         }
+    }
+
+    /// Overrides the vector tile URL template (`{z}`, `{x}`, `{y}`) and its maximum zoom at runtime.
+    pub fn set_tile_addresses(&self, template: String, max_zoom: u8) {
+        let mut drawing = self.engine();
+        drawing.0.tile_addresses_override = Some((template.clone(), max_zoom));
+        drawing.0.engine.set_tile_addresses(template, max_zoom);
+    }
+
+    /// Configures and enables a Terrarium terrain tile source (`{z}`, `{x}`, `{y}`) for 3D ground relief.
+    pub fn set_terrain_source(&self, template: String, max_zoom: u8) {
+        self.engine().set_terrain_source(template, max_zoom);
+    }
+
+    /// Enables or disables 3D ground relief rendering.
+    pub fn set_ground_relief_enabled(&self, enabled: bool) {
+        self.engine().set_ground_relief_enabled(enabled);
+    }
+
+    /// Bilinearly samples terrain elevation in metres at `(longitude, latitude)`
+    /// from the finest loaded relief tile, or `None` if no relief tile covers the point yet.
+    pub fn elevation(&self, longitude: f64, latitude: f64) -> Option<f32> {
+        self.engine().elevation(longitude, latitude)
+    }
+
+    /// Monotonically incremented whenever any new ground relief tile finishes loading.
+    pub fn relief_revision(&self) -> u64 {
+        self.engine().relief_revision()
+    }
+
+    /// Registers or replaces a skinned GLB scene model anchored at `(longitude, latitude, altitude_m)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_skinned_model_from_glb(
+        &self,
+        id: String,
+        glb_bytes: Vec<u8>,
+        longitude: f64,
+        latitude: f64,
+        altitude_m: f32,
+        bearing_deg: f32,
+        scale: f32,
+    ) -> Result<(), MapEngineError> {
+        self.engine()
+            .set_skinned_model_from_glb(id, &glb_bytes, longitude, latitude, altitude_m, bearing_deg, scale)
+            .map_err(|error| {
+                let reason = error.to_string();
+                log::error!("the scene model could not be loaded: {reason}");
+                MapEngineError::SceneModel { reason }
+            })
+    }
+
+    /// Updates a registered skinned model's placement and skeletal joint matrices (`16 * N` column-major `f32` values).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_skinned_model_pose(
+        &self,
+        id: String,
+        longitude: f64,
+        latitude: f64,
+        altitude_m: f32,
+        bearing_deg: f32,
+        scale: f32,
+        joint_matrices: Vec<f32>,
+    ) -> bool {
+        self.engine().update_skinned_model_pose(&id, longitude, latitude, altitude_m, bearing_deg, scale, &joint_matrices)
+    }
+
+    /// Removes a skinned scene model by ID.
+    pub fn remove_skinned_model(&self, id: String) -> bool {
+        self.engine().remove_skinned_model(&id)
     }
 }
 

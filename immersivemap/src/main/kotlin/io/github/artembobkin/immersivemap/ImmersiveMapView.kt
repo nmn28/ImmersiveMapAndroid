@@ -11,6 +11,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.AttributeSet
 import android.view.Choreographer
 import android.view.GestureDetector
@@ -64,6 +65,18 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     var onError: ((reason: String?) -> Unit)? = null
 
     /**
+     * Called on the main thread when engine creation (e.g. Vulkan init) or
+     * style loading throws, so callers can fall back cleanly.
+     */
+    var onEngineError: ((Throwable) -> Unit)? = null
+
+    /**
+     * Called on the main thread whenever new 3D ground relief tiles finish
+     * loading (when `engine.reliefRevision()` increases after a frame).
+     */
+    var onReliefLoaded: (() -> Unit)? = null
+
+    /**
      * The style file the map is drawn by: [ImmersiveMapStyleFile.day],
      * [ImmersiveMapStyleFile.night] or a file of the app's own. Another
      * file is taken with the map kept on screen while its tiles are made
@@ -106,6 +119,29 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private var labelsEnabled: Boolean? = null
     private var labelLanguage: String? = null
 
+    private data class TileSourceConfig(val template: String, val maxZoom: UByte)
+
+    private class PendingSkinnedModel(
+        val id: String,
+        val glbBytes: ByteArray,
+        var longitude: Double,
+        var latitude: Double,
+        var altitudeM: Float,
+        var bearingDeg: Float,
+        var scale: Float,
+        var jointMatrices: FloatArray? = null,
+        val onError: ((String) -> Unit)? = null,
+    )
+
+    /** Runtime overrides preserved across engine creations. Render thread only. */
+    private var tileAddresses: TileSourceConfig? = null
+    private var terrainSource: TileSourceConfig? = null
+    private var groundReliefEnabled: Boolean? = null
+    private val pendingSkinnedModels = LinkedHashMap<String, PendingSkinnedModel>()
+
+    /** Last seen ground relief revision. Render thread only. */
+    private var lastReliefRevision: ULong = 0UL
+
     /** Why the map is not drawn, shown in its place, null while it is. Main thread only. */
     private var error: String? = null
     private val errorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -124,6 +160,11 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             val animating = engine.advanceAnimations(frameTimeNanos / NANOS_PER_SECOND)
             val tiles = engine.render()
             onFrame?.let { listener -> post { listener(tiles) } }
+            val reliefRevision = engine.reliefRevision()
+            if (reliefRevision > lastReliefRevision) {
+                lastReliefRevision = reliefRevision
+                post { onReliefLoaded?.invoke() }
+            }
             val now = engine.visibleCredits()
             if (now != credits) {
                 credits = now
@@ -171,12 +212,16 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     }
 
     /** Shows why the map is not drawn, or the map again with null. Render thread. */
-    private fun report(reason: String?) {
+    private fun report(reason: String?, cause: Throwable? = null) {
         post {
-            if (error == reason) return@post
-            error = reason
-            invalidate()
-            onError?.invoke(reason)
+            if (error != reason) {
+                error = reason
+                invalidate()
+                onError?.invoke(reason)
+            }
+            if (cause != null) {
+                onEngineError?.invoke(cause)
+            }
         }
     }
 
@@ -187,13 +232,14 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private fun readStyle(): ByteArray? {
         val file = style
         if (file == null) {
-            report("No style file: the map is drawn by an .imstyle file.")
+            val reason = "No style file: the map is drawn by an .imstyle file."
+            report(reason, IllegalStateException(reason))
             return null
         }
         return try {
             file.read(context)
         } catch (failure: IOException) {
-            report("The style file could not be opened: ${failure.message}")
+            report("The style file could not be opened: ${failure.message}", failure)
             null
         }
     }
@@ -211,7 +257,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 current.setStyleFile(bytes, systemLanguage())
                 true
             } catch (failure: MapEngineException) {
-                report(failure.message)
+                report(failure.message, failure)
                 false
             }
         } ?: false
@@ -228,31 +274,89 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val surface = surface ?: return
         val bytes = readStyle() ?: return
         // The engine takes over the window's reference, and releases it even when it cannot be made.
-        val window = NativeWindows.acquire(surface)
+        val window = try {
+            NativeWindows.acquire(surface)
+        } catch (failure: Throwable) {
+            report(failure.message ?: failure.toString(), failure)
+            return
+        }
         val labels = LabelImages.read(context)
         credits = null
+        lastReliefRevision = 0UL
+        val tileConfig = tileAddresses
+        val terrainConfig = terrainSource
         engine = try {
             if (window == 0L) {
+                val failure = IllegalStateException("The Surface has no native window.")
+                report(failure.message, failure)
                 null
             } else {
                 ImmersiveMapEngine(
-                    window, context.cacheDir.absolutePath, surfaceWidth, surfaceHeight, density, bytes, systemLanguage(),
-                    OverviewArchive.read(context), labels, TreeModel.read(context),
+                    window,
+                    context.cacheDir.absolutePath,
+                    surfaceWidth,
+                    surfaceHeight,
+                    density,
+                    bytes,
+                    systemLanguage(),
+                    OverviewArchive.read(context),
+                    labels,
+                    TreeModel.read(context),
+                    tileConfig?.template,
+                    tileConfig?.maxZoom,
+                    terrainConfig?.template,
+                    terrainConfig?.maxZoom,
                 )
             }
-        } catch (failure: MapEngineException) {
+        } catch (failure: Throwable) {
             // The engine logged why; the reason stands in the map's place.
-            report(failure.message)
+            report(failure.message ?: failure.toString(), failure)
             null
         }
         val made = engine ?: return
         report(null)
+        val reliefEnabled = groundReliefEnabled
+        if (reliefEnabled != null && (terrainConfig == null || !reliefEnabled)) {
+            made.setGroundReliefEnabled(reliefEnabled)
+        }
+        lastReliefRevision = made.reliefRevision()
         pendingCamera?.let { camera ->
             made.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
             pendingCamera = null
         }
         // A new engine has the file's labels: it takes what the app's code set over them.
         if (labelsEnabled != null || labelLanguage != null) made.setLabels(labelsEnabled, labelLanguage)
+        if (pendingSkinnedModels.isNotEmpty()) {
+            val models = pendingSkinnedModels.values.toList()
+            pendingSkinnedModels.clear()
+            for (model in models) {
+                try {
+                    made.setSkinnedModelFromGlb(
+                        model.id,
+                        model.glbBytes,
+                        model.longitude,
+                        model.latitude,
+                        model.altitudeM,
+                        model.bearingDeg,
+                        model.scale,
+                    )
+                    model.jointMatrices?.let { matrices ->
+                        made.updateSkinnedModelPose(
+                            model.id,
+                            model.longitude,
+                            model.latitude,
+                            model.altitudeM,
+                            model.bearingDeg,
+                            model.scale,
+                            matrices.asList(),
+                        )
+                    }
+                } catch (failure: MapEngineException) {
+                    val reason = failure.message ?: failure.toString()
+                    model.onError?.let { callback -> post { callback(reason) } }
+                }
+            }
+        }
     }
 
     /** Destroys the engine, and stops its frames. Render thread. */
@@ -343,6 +447,152 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /** Tilts the camera by an angle in radians, within the engine's range. */
     fun tiltBy(radians: Double) = command { it.tilt(radians) }
+
+    /**
+     * Overrides the vector tile URL template (`{z}`, `{x}`, `{y}`) and its maximum zoom.
+     * Applied on engine creation if called before the surface is ready, or immediately if live.
+     */
+    fun setTileAddresses(template: String, maxZoom: Int) {
+        val clampedZoom = maxZoom.coerceIn(0, 255).toUByte()
+        render.post {
+            tileAddresses = TileSourceConfig(template, clampedZoom)
+            engine?.setTileAddresses(template, clampedZoom)
+        }
+        requestFrame()
+    }
+
+    /**
+     * Configures and enables a Terrarium terrain tile source (`{z}`, `{x}`, `{y}`) for 3D ground relief.
+     * Applied on engine creation if called before the surface is ready, or immediately if live.
+     */
+    fun setTerrainSource(template: String, maxZoom: Int) {
+        val clampedZoom = maxZoom.coerceIn(0, 255).toUByte()
+        render.post {
+            terrainSource = TileSourceConfig(template, clampedZoom)
+            groundReliefEnabled = true
+            engine?.setTerrainSource(template, clampedZoom)
+        }
+        requestFrame()
+    }
+
+    /**
+     * Enables or disables 3D ground relief rendering.
+     * Applied on engine creation if called before the surface is ready, or immediately if live.
+     */
+    fun setGroundReliefEnabled(enabled: Boolean) {
+        render.post {
+            groundReliefEnabled = enabled
+            engine?.setGroundReliefEnabled(enabled)
+        }
+        requestFrame()
+    }
+
+    /**
+     * Bilinearly samples terrain elevation in metres at `(longitude, latitude)`
+     * from the finest loaded relief tile, or null if no relief tile covers the point yet.
+     */
+    fun elevation(longitude: Double, latitude: Double): Double? {
+        if (Looper.myLooper() == renderThread.looper) {
+            return engine?.elevation(longitude, latitude)?.toDouble()
+        }
+        var result: Double? = null
+        val done = CountDownLatch(1)
+        val posted = render.post {
+            try {
+                result = engine?.elevation(longitude, latitude)?.toDouble()
+            } finally {
+                done.countDown()
+            }
+        }
+        if (!posted) return null
+        try {
+            done.await()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return result
+    }
+
+    /**
+     * Registers or replaces a skinned GLB 3D scene model anchored at `(longitude, latitude, altitudeM)`.
+     * Queued until engine creation if called before the surface is ready.
+     */
+    fun setSkinnedModelFromGlb(
+        id: String,
+        glbBytes: ByteArray,
+        longitude: Double,
+        latitude: Double,
+        altitudeM: Float,
+        bearingDeg: Float,
+        scale: Float,
+        onError: ((String) -> Unit)? = null,
+    ) {
+        render.post {
+            val current = engine
+            if (current == null) {
+                pendingSkinnedModels[id] = PendingSkinnedModel(
+                    id = id,
+                    glbBytes = glbBytes,
+                    longitude = longitude,
+                    latitude = latitude,
+                    altitudeM = altitudeM,
+                    bearingDeg = bearingDeg,
+                    scale = scale,
+                    onError = onError,
+                )
+            } else {
+                pendingSkinnedModels.remove(id)
+                try {
+                    current.setSkinnedModelFromGlb(id, glbBytes, longitude, latitude, altitudeM, bearingDeg, scale)
+                } catch (failure: MapEngineException) {
+                    val reason = failure.message ?: failure.toString()
+                    onError?.let { callback -> post { callback(reason) } }
+                }
+            }
+        }
+        requestFrame()
+    }
+
+    /**
+     * Updates a registered skinned 3D model's geographic placement and skeletal joint matrices
+     * (`16 * N` column-major floats).
+     */
+    fun updateSkinnedModelPose(
+        id: String,
+        longitude: Double,
+        latitude: Double,
+        altitudeM: Float,
+        bearingDeg: Float,
+        scale: Float,
+        jointMatrices: FloatArray,
+    ) {
+        val matrices = jointMatrices.copyOf()
+        render.post {
+            val current = engine
+            if (current == null) {
+                pendingSkinnedModels[id]?.let { pending ->
+                    pending.longitude = longitude
+                    pending.latitude = latitude
+                    pending.altitudeM = altitudeM
+                    pending.bearingDeg = bearingDeg
+                    pending.scale = scale
+                    pending.jointMatrices = matrices
+                }
+            } else {
+                current.updateSkinnedModelPose(id, longitude, latitude, altitudeM, bearingDeg, scale, matrices.asList())
+            }
+        }
+        requestFrame()
+    }
+
+    /** Removes a registered skinned 3D scene model by ID. */
+    fun removeSkinnedModel(id: String) {
+        render.post {
+            pendingSkinnedModels.remove(id)
+            engine?.removeSkinnedModel(id)
+        }
+        requestFrame()
+    }
 
     /** Runs a call on the render thread against the engine, when there is one, and asks for a frame. */
     private fun command(call: (ImmersiveMapEngine) -> Unit) {
