@@ -13,7 +13,7 @@ android {
 
     defaultConfig {
         applicationId = "io.github.artembobkin.immersivemap.demo"
-        minSdk = 29
+        minSdk = 26
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"

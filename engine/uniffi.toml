@@ -1,5 +1,5 @@
 # The Kotlin binding UniFFI generates (the Gradle build's generateEngineBinding task).
 [bindings.kotlin]
 package_name = "io.github.artembobkin.immersivemap.engine"
-# Android's own cleaner from API 34, JNA's before: the library runs from API 29.
+# Android's own cleaner from API 34, JNA's before: the library runs from API 26.
 android = true

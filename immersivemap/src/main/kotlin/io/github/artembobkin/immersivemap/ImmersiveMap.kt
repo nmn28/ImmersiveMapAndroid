@@ -818,6 +818,9 @@ class ImmersiveMapState internal constructor() {
     /** Returns true when dynamic weather, water, wind sway, active routes, or label fades require continuous redraws. */
     fun needsContinuousRedraw(): Boolean = view?.needsContinuousRedraw() ?: false
 
+    /** Returns the active GPU backend identifier (`"vulkan"`, `"gl"`, etc.), or `""` before engine init. */
+    fun backendName(): String = view?.backendName() ?: ""
+
     // Phase 3B: 2D GPU Pins, Clustering, User Location, App Vector Layers, Raster & MVT Overlays, Camera & Presets
 
     /** Replaces the active set of GPU-rendered 2D screen-space pins & clusters. */

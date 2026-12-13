@@ -989,7 +989,7 @@ impl ImmersiveMapEngine {
                 settings = settings.with_terrain_source(template, max_zoom);
             }
             let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-            descriptor.backends = wgpu::Backends::VULKAN;
+            descriptor.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
             let instance = wgpu::Instance::new(descriptor);
             let window_handle = AndroidNdkWindowHandle::new(window.ptr().cast());
             let target = wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(RawDisplayHandle::Android(AndroidDisplayHandle::new())), raw_window_handle: RawWindowHandle::AndroidNdk(window_handle) };
@@ -1004,9 +1004,30 @@ impl ImmersiveMapEngine {
                 tiles = tiles.with_tree_model(Arc::from(model));
             }
             if let Some(images) = labels {
-                tiles = tiles.with_labels(LabelImages { text_atlas: Arc::from(images.text_atlas), thin_text_atlas: Arc::from(images.thin_text_atlas), poi_sprites: Arc::from(images.poi_sprites) });
+                tiles = tiles.with_labels(LabelImages {
+                    text_atlas: Some(Arc::from(images.text_atlas)),
+                    thin_text_atlas: Some(Arc::from(images.thin_text_atlas)),
+                    poi_sprites: Arc::from(images.poi_sprites),
+                });
             }
-            let engine = pollster::block_on(MapEngine::with_surface(&instance, surface, width, height, f64::from(density), &tiles, &settings)).map_err(|error| failed(error.to_string()))?;
+            let adapter = pollster::block_on(map_render::request_preferred_adapter(
+                Some(&surface),
+                &instance,
+                &[wgpu::Backends::VULKAN, wgpu::Backends::GL],
+                true,
+            ))
+            .map_err(&failed)?;
+            let engine = pollster::block_on(MapEngine::with_adapter_and_surface(
+                adapter,
+                surface,
+                width,
+                height,
+                f64::from(density),
+                &tiles,
+                &settings,
+            ))
+            .map_err(|error| failed(error.to_string()))?;
+            log::warn!(target: "3D-PERF", "backend={}", engine.backend_name());
             for line in engine.gpu_report().lines() {
                 log::info!("{line}");
             }
@@ -1763,6 +1784,11 @@ impl ImmersiveMapEngine {
     pub fn needs_continuous_redraw(&self) -> bool {
         self.engine().needs_continuous_redraw()
     }
+
+    /// Returns the active GPU backend identifier (`"vulkan"`, `"gl"`, `"metal"`, `"dx12"`, etc.).
+    pub fn backend_name(&self) -> String {
+        self.engine().backend_name().to_owned()
+    }
 }
 
 impl ImmersiveMapEngine {
@@ -2269,5 +2295,12 @@ mod tests {
         wrapper.set_endure_style_preset(FfiEndureStylePreset::Light);
         assert!(wrapper.labels_enabled());
         assert!(wrapper.render() >= 0);
+    }
+
+    #[test]
+    fn backend_name_is_exposed_and_non_empty() {
+        let wrapper = make_offscreen_wrapper();
+        let backend = wrapper.backend_name();
+        assert!(!backend.is_empty(), "backend_name() should report a non-empty GPU backend");
     }
 }

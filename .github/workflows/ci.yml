@@ -66,7 +66,7 @@ jobs:
 
       - name: Clippy, the binding
         working-directory: engine
-        run: cargo ndk -t arm64-v8a --platform 29 clippy --locked -- -D warnings
+        run: cargo ndk -t arm64-v8a --platform 26 clippy --locked -- -D warnings
 
       # The app is the debug build, signed with the runner's own debug key:
       # it installs, but not over a copy from another run. The engine inside

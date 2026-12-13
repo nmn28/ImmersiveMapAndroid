@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.util.AttributeSet
+import android.util.Log
 import android.view.Choreographer
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -510,6 +511,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             null
         }
         val made = engine ?: return
+        Log.w("3D-PERF", "backend=${made.backendName()}")
         engineStartNanos = System.nanoTime()
         report(null)
         val reliefEnabled = groundReliefEnabled
@@ -1428,6 +1430,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /** Returns true when dynamic weather, water, wind sway, active routes, or label fades require continuous redraws. */
     fun needsContinuousRedraw(): Boolean = queryEngine(false) { it.needsContinuousRedraw() }
+
+    /** Returns the active GPU backend identifier (`"vulkan"`, `"gl"`, etc.), or `""` before engine init. */
+    fun backendName(): String = queryEngine("") { it.backendName() }
 
     // Phase 3B: 2D GPU Pins, Clustering, User Location, App Vector Layers, Raster & MVT Overlays, Camera & Presets
 
