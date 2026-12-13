@@ -29,9 +29,11 @@ use map_render::labels::atlases::LabelImages;
 #[cfg(target_os = "android")]
 use map_render::TileSettings;
 use map_render::{
-    EndureDrapedRoute, EndureEnvironmentConfig, EndureInstanceInput, EndureLightningBolt,
-    EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind, EndurePickResult,
-    EndurePrecipSpecies, EndureWeatherConfig, LabelLanguage, LabelSettings, MapEngine, MapSettings,
+    ClusterInputPoint, ClusterOutput, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig,
+    EndureInstanceInput, EndureLightningBolt, EndureMvtRouteHit, EndureOverlayVolume,
+    EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D,
+    EndurePolyline2D, EndurePrecipSpecies, EndureStylePreset, EndureVector2DHit,
+    EndureVector2DKind, EndureWeatherConfig, LabelLanguage, LabelSettings, MapEngine, MapSettings,
 };
 #[cfg(target_os = "android")]
 use ndk::native_window::NativeWindow;
@@ -467,6 +469,8 @@ impl From<FfiEndureOverlayVolume> for EndureOverlayVolume {
 /// Classification of what a screen-space pick ray intersected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiEndurePickKind {
+    Pin2D,
+    RouteMvt,
     InstancedProp,
     ProceduralBuilding,
     GroundWater,
@@ -476,6 +480,8 @@ pub enum FfiEndurePickKind {
 impl From<EndurePickKind> for FfiEndurePickKind {
     fn from(v: EndurePickKind) -> Self {
         match v {
+            EndurePickKind::Pin2D => Self::Pin2D,
+            EndurePickKind::RouteMvt => Self::RouteMvt,
             EndurePickKind::InstancedProp => Self::InstancedProp,
             EndurePickKind::ProceduralBuilding => Self::ProceduralBuilding,
             EndurePickKind::GroundWater => Self::GroundWater,
@@ -508,6 +514,372 @@ impl From<EndurePickResult> for FfiEndurePickResult {
             lat: v.lat,
             elev_m: v.elev_m,
             distance_m: v.distance_m,
+        }
+    }
+}
+
+/// Geographic 2D coordinate `(lng, lat)` in degrees for 2D overlays and unprojection.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiGeoPoint2 {
+    pub lng: f64,
+    pub lat: f64,
+}
+
+/// Screen-space 2D coordinate `(x, y)` in device pixels.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiScreenPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Snapshot of the current camera state: `(latitude, longitude)` in degrees, `zoom`,
+/// `bearing` (radians), and `pitch` (radians).
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiCameraSnapshot {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub zoom: f64,
+    pub bearing: f64,
+    pub pitch: f64,
+}
+
+/// One geographic point input to `ImmersiveMapEngine::cluster_points_2d`.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiClusterInputPoint {
+    pub id: u64,
+    pub lng: f64,
+    pub lat: f64,
+}
+
+impl From<FfiClusterInputPoint> for ClusterInputPoint {
+    fn from(v: FfiClusterInputPoint) -> Self {
+        Self {
+            id: v.id,
+            lng: v.lng,
+            lat: v.lat,
+        }
+    }
+}
+
+/// One clustered or unclustered output point produced by `ImmersiveMapEngine::cluster_points_2d`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiClusterOutput {
+    pub id: u64,
+    pub lng: f64,
+    pub lat: f64,
+    pub count: u32,
+    pub is_cluster: bool,
+    pub expansion_zoom: f32,
+    pub first_member_id: u64,
+    pub member_indices: Vec<u32>,
+}
+
+impl From<ClusterOutput> for FfiClusterOutput {
+    fn from(v: ClusterOutput) -> Self {
+        Self {
+            id: v.id,
+            lng: v.lng,
+            lat: v.lat,
+            count: v.count,
+            is_cluster: v.is_cluster,
+            expansion_zoom: v.expansion_zoom,
+            first_member_id: v.first_member_id,
+            member_indices: v.member_indices,
+        }
+    }
+}
+
+/// One GPU-rendered 2D screen-space pin or cluster marker.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndurePin2D {
+    pub id: String,
+    pub lng: f64,
+    pub lat: f64,
+    #[uniffi(default = 0.18)]
+    pub color_r: f32,
+    #[uniffi(default = 0.48)]
+    pub color_g: f32,
+    #[uniffi(default = 0.96)]
+    pub color_b: f32,
+    #[uniffi(default = 1.0)]
+    pub color_a: f32,
+    #[uniffi(default = 1.0)]
+    pub stroke_r: f32,
+    #[uniffi(default = 1.0)]
+    pub stroke_g: f32,
+    #[uniffi(default = 1.0)]
+    pub stroke_b: f32,
+    #[uniffi(default = 1.0)]
+    pub stroke_a: f32,
+    #[uniffi(default = 10.0)]
+    pub radius_px: f32,
+    #[uniffi(default = 2.0)]
+    pub stroke_px: f32,
+    #[uniffi(default = false)]
+    pub is_cluster: bool,
+    #[uniffi(default = 1)]
+    pub count: u32,
+    #[uniffi(default = false)]
+    pub selected: bool,
+    #[uniffi(default = "")]
+    pub category: String,
+    #[uniffi(default = "")]
+    pub title: String,
+    #[uniffi(default = "")]
+    pub subtitle: String,
+    #[uniffi(default = 0)]
+    pub draw_priority: i32,
+}
+
+impl From<FfiEndurePin2D> for EndurePin2D {
+    fn from(v: FfiEndurePin2D) -> Self {
+        Self {
+            id: v.id,
+            lng: v.lng,
+            lat: v.lat,
+            color_rgba: [v.color_r, v.color_g, v.color_b, v.color_a],
+            stroke_rgba: [v.stroke_r, v.stroke_g, v.stroke_b, v.stroke_a],
+            radius_px: v.radius_px,
+            stroke_px: v.stroke_px,
+            is_cluster: v.is_cluster,
+            count: v.count,
+            selected: v.selected,
+            category: v.category,
+            title: v.title,
+            subtitle: v.subtitle,
+            draw_priority: v.draw_priority,
+        }
+    }
+}
+
+impl From<EndurePin2D> for FfiEndurePin2D {
+    fn from(v: EndurePin2D) -> Self {
+        Self {
+            id: v.id,
+            lng: v.lng,
+            lat: v.lat,
+            color_r: v.color_rgba[0],
+            color_g: v.color_rgba[1],
+            color_b: v.color_rgba[2],
+            color_a: v.color_rgba[3],
+            stroke_r: v.stroke_rgba[0],
+            stroke_g: v.stroke_rgba[1],
+            stroke_b: v.stroke_rgba[2],
+            stroke_a: v.stroke_rgba[3],
+            radius_px: v.radius_px,
+            stroke_px: v.stroke_px,
+            is_cluster: v.is_cluster,
+            count: v.count,
+            selected: v.selected,
+            category: v.category,
+            title: v.title,
+            subtitle: v.subtitle,
+            draw_priority: v.draw_priority,
+        }
+    }
+}
+
+/// One GeoJSON-style 2D polygon (exterior + optional holes) rendered in `RenderLayer::AppLayers`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndurePolygon2D {
+    pub id: String,
+    pub exterior: Vec<FfiGeoPoint2>,
+    #[uniffi(default = [])]
+    pub holes: Vec<Vec<FfiGeoPoint2>>,
+    pub fill_r: f32,
+    pub fill_g: f32,
+    pub fill_b: f32,
+    pub fill_a: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_r: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_g: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_b: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_a: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_width_px: f32,
+    #[uniffi(default = 0)]
+    pub z_order: i32,
+}
+
+impl From<FfiEndurePolygon2D> for EndurePolygon2D {
+    fn from(v: FfiEndurePolygon2D) -> Self {
+        Self {
+            id: v.id,
+            exterior: v.exterior.into_iter().map(|p| [p.lng, p.lat]).collect(),
+            holes: v
+                .holes
+                .into_iter()
+                .map(|ring| ring.into_iter().map(|p| [p.lng, p.lat]).collect())
+                .collect(),
+            fill_rgba: [v.fill_r, v.fill_g, v.fill_b, v.fill_a],
+            stroke_rgba: [v.stroke_r, v.stroke_g, v.stroke_b, v.stroke_a],
+            stroke_width_px: v.stroke_width_px,
+            z_order: v.z_order,
+        }
+    }
+}
+
+/// One 2D polyline with optional outer casing rendered in `RenderLayer::AppLayers`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndurePolyline2D {
+    pub id: String,
+    pub points: Vec<FfiGeoPoint2>,
+    pub color_r: f32,
+    pub color_g: f32,
+    pub color_b: f32,
+    pub color_a: f32,
+    pub width_px: f32,
+    #[uniffi(default = 0.0)]
+    pub casing_r: f32,
+    #[uniffi(default = 0.0)]
+    pub casing_g: f32,
+    #[uniffi(default = 0.0)]
+    pub casing_b: f32,
+    #[uniffi(default = 0.0)]
+    pub casing_a: f32,
+    #[uniffi(default = 0.0)]
+    pub casing_width_px: f32,
+    #[uniffi(default = 0)]
+    pub z_order: i32,
+}
+
+impl From<FfiEndurePolyline2D> for EndurePolyline2D {
+    fn from(v: FfiEndurePolyline2D) -> Self {
+        Self {
+            id: v.id,
+            points: v.points.into_iter().map(|p| [p.lng, p.lat]).collect(),
+            color_rgba: [v.color_r, v.color_g, v.color_b, v.color_a],
+            width_px: v.width_px,
+            casing_rgba: [v.casing_r, v.casing_g, v.casing_b, v.casing_a],
+            casing_width_px: v.casing_width_px,
+            z_order: v.z_order,
+        }
+    }
+}
+
+/// One 2D circle / disc primitive rendered in `RenderLayer::AppLayers`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureCircle2D {
+    pub id: String,
+    pub lng: f64,
+    pub lat: f64,
+    #[uniffi(default = 8.0)]
+    pub radius_px: f32,
+    #[uniffi(default = 0.0)]
+    pub radius_m: f32,
+    pub fill_r: f32,
+    pub fill_g: f32,
+    pub fill_b: f32,
+    pub fill_a: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_r: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_g: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_b: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_a: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_px: f32,
+    #[uniffi(default = 0)]
+    pub z_order: i32,
+}
+
+impl From<FfiEndureCircle2D> for EndureCircle2D {
+    fn from(v: FfiEndureCircle2D) -> Self {
+        Self {
+            id: v.id,
+            lng: v.lng,
+            lat: v.lat,
+            radius_px: v.radius_px,
+            radius_m: v.radius_m,
+            fill_rgba: [v.fill_r, v.fill_g, v.fill_b, v.fill_a],
+            stroke_rgba: [v.stroke_r, v.stroke_g, v.stroke_b, v.stroke_a],
+            stroke_px: v.stroke_px,
+            z_order: v.z_order,
+        }
+    }
+}
+
+/// Kind of 2D app vector primitive returned by `FfiEndureVector2DHit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiEndureVector2DKind {
+    Polygon,
+    Polyline,
+    Circle,
+}
+
+impl From<EndureVector2DKind> for FfiEndureVector2DKind {
+    fn from(v: EndureVector2DKind) -> Self {
+        match v {
+            EndureVector2DKind::Polygon => Self::Polygon,
+            EndureVector2DKind::Polyline => Self::Polyline,
+            EndureVector2DKind::Circle => Self::Circle,
+        }
+    }
+}
+
+/// Hit-test result for 2D app vector layers (polygons, polylines, circles).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureVector2DHit {
+    pub layer_id: String,
+    pub feature_id: String,
+    pub kind: FfiEndureVector2DKind,
+}
+
+impl From<EndureVector2DHit> for FfiEndureVector2DHit {
+    fn from(v: EndureVector2DHit) -> Self {
+        Self {
+            layer_id: v.layer_id,
+            feature_id: v.feature_id,
+            kind: v.kind.into(),
+        }
+    }
+}
+
+/// Hit-test result for a secondary MVT route feature returned by `pick_mvt_routes`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureMvtRouteHit {
+    pub id: String,
+    pub activity_type: String,
+    pub username: String,
+    pub display_name: String,
+    pub distance_m: f64,
+    pub created_at: String,
+}
+
+impl From<EndureMvtRouteHit> for FfiEndureMvtRouteHit {
+    fn from(v: EndureMvtRouteHit) -> Self {
+        Self {
+            id: v.id,
+            activity_type: v.activity_type,
+            username: v.username,
+            display_name: v.display_name,
+            distance_m: v.distance_m,
+            created_at: v.created_at,
+        }
+    }
+}
+
+/// Built-in Endure basemap visual presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiEndureStylePreset {
+    Light,
+    Dark,
+    AncientLight,
+    AncientDark,
+}
+
+impl From<FfiEndureStylePreset> for EndureStylePreset {
+    fn from(v: FfiEndureStylePreset) -> Self {
+        match v {
+            FfiEndureStylePreset::Light => Self::Light,
+            FfiEndureStylePreset::Dark => Self::Dark,
+            FfiEndureStylePreset::AncientLight => Self::AncientLight,
+            FfiEndureStylePreset::AncientDark => Self::AncientDark,
         }
     }
 }
@@ -1120,10 +1492,247 @@ impl ImmersiveMapEngine {
         self.engine().set_overlay_volumes(converted);
     }
 
-    /// Unprojects `(screen_x, screen_y)` in device pixels and tests instanced props ->
-    /// procedural buildings -> ground water -> terrain heightfield raymarch.
+    /// Unprojects `(screen_x, screen_y)` in device pixels and tests in priority order:
+    /// `Pin2D` -> `RouteMvt` -> `InstancedProp` -> `ProceduralBuilding` -> `GroundWater` -> `Terrain`.
     pub fn pick(&self, screen_x: f32, screen_y: f32) -> Option<FfiEndurePickResult> {
         self.engine().pick(screen_x, screen_y).map(Into::into)
+    }
+
+    // ---- Phase 3B: 2D GPU Pins, Clustering & User Location ----
+
+    /// Replaces the active set of GPU-rendered 2D screen-space pins & clusters.
+    pub fn set_pins_2d(&self, pins: Vec<FfiEndurePin2D>) {
+        let converted = pins.into_iter().map(Into::into).collect();
+        self.engine().set_pins_2d(converted);
+    }
+
+    /// Clusters geographic points deterministically via shared `map_frame::cluster::cluster_points`.
+    pub fn cluster_points_2d(
+        &self,
+        points: Vec<FfiClusterInputPoint>,
+        zoom: f64,
+        radius_px: f64,
+        max_zoom: f64,
+    ) -> Vec<FfiClusterOutput> {
+        let converted: Vec<ClusterInputPoint> = points.into_iter().map(Into::into).collect();
+        self.engine()
+            .cluster_points_2d(&converted, zoom, radius_px, max_zoom)
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    /// Hit-tests GPU 2D pins at `(screen_x, screen_y)` in device pixels.
+    pub fn pick_pin_2d(&self, screen_x: f32, screen_y: f32) -> Option<FfiEndurePin2D> {
+        self.engine().pick_pin_2d(screen_x, screen_y).map(Into::into)
+    }
+
+    /// Updates the live user-location blue dot, pulsing accuracy ring, and compass heading cone.
+    pub fn set_user_location(
+        &self,
+        lng: f64,
+        lat: f64,
+        accuracy_m: f32,
+        heading_deg: Option<f32>,
+        visible: bool,
+    ) {
+        self.engine()
+            .set_user_location(lng, lat, accuracy_m, heading_deg, visible);
+    }
+
+    // ---- Phase 3B: 2D App Vector Layers ----
+
+    /// Sets GeoJSON polygons (exterior + holes, earcut-triangulated) for `layer_id`.
+    pub fn set_geojson_polygons_2d(&self, layer_id: String, polygons: Vec<FfiEndurePolygon2D>) {
+        let converted = polygons.into_iter().map(Into::into).collect();
+        self.engine().set_geojson_polygons_2d(layer_id, converted);
+    }
+
+    /// Sets mitered 2D polylines (with optional casing) for `layer_id`.
+    pub fn set_polylines_2d(&self, layer_id: String, polylines: Vec<FfiEndurePolyline2D>) {
+        let converted = polylines.into_iter().map(Into::into).collect();
+        self.engine().set_polylines_2d(layer_id, converted);
+    }
+
+    /// Sets 2D circles/discs (screen-pixel or ground-metre radius) for `layer_id`.
+    pub fn set_circles_2d(&self, layer_id: String, circles: Vec<FfiEndureCircle2D>) {
+        let converted = circles.into_iter().map(Into::into).collect();
+        self.engine().set_circles_2d(layer_id, converted);
+    }
+
+    /// Removes a 2D vector overlay layer by ID.
+    pub fn remove_vector_layer_2d(&self, layer_id: String) -> bool {
+        self.engine().remove_vector_layer_2d(&layer_id)
+    }
+
+    /// Hit-tests 2D app vector layers (circles -> polylines -> polygons) at `(screen_x, screen_y)`.
+    pub fn pick_vector_layer_2d(
+        &self,
+        screen_x: f32,
+        screen_y: f32,
+        radius_px: f32,
+    ) -> Option<FfiEndureVector2DHit> {
+        self.engine()
+            .pick_vector_layer_2d(screen_x, screen_y, radius_px)
+            .map(Into::into)
+    }
+
+    // ---- Phase 3B: External Raster Tile Overlays ----
+
+    /// Configures or updates an external `{z}/{x}/{y}` raster tile overlay
+    /// (RainViewer / NOAA MRMS precipitation radar, CAMS AQI heatmap).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_raster_overlay(
+        &self,
+        id: String,
+        url_template: String,
+        min_zoom: u8,
+        max_zoom: u8,
+        opacity: f32,
+        fade_start_zoom: f32,
+        fade_end_zoom: f32,
+        visible: bool,
+    ) {
+        self.engine().set_raster_overlay(
+            id,
+            url_template,
+            min_zoom,
+            max_zoom,
+            opacity,
+            fade_start_zoom,
+            fade_end_zoom,
+            visible,
+        );
+    }
+
+    /// Removes an external raster tile overlay and releases its cached GPU tiles.
+    pub fn remove_raster_overlay(&self, id: String) -> bool {
+        self.engine().remove_raster_overlay(&id)
+    }
+
+    // ---- Phase 3B: Secondary MVT Route Overlays ----
+
+    /// Configures or updates a secondary MVT route vector tile overlay (e.g. `endure-martin`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_mvt_route_overlay(
+        &self,
+        id: String,
+        url_template: String,
+        source_layer: String,
+        min_zoom: u8,
+        max_zoom: u8,
+        visible: bool,
+        filter_activity_types: Vec<String>,
+        selected_route_ids: Vec<String>,
+    ) {
+        self.engine().set_mvt_route_overlay(
+            id,
+            url_template,
+            source_layer,
+            min_zoom,
+            max_zoom,
+            visible,
+            filter_activity_types,
+            selected_route_ids,
+        );
+    }
+
+    /// Clears cached tiles for an MVT route overlay so it re-fetches fresh tiles on next frame.
+    pub fn refresh_mvt_route_overlay(&self, id: String) -> bool {
+        self.engine().refresh_mvt_route_overlay(&id)
+    }
+
+    /// Removes a secondary MVT route overlay by ID.
+    pub fn remove_mvt_route_overlay(&self, id: String) -> bool {
+        self.engine().remove_mvt_route_overlay(&id)
+    }
+
+    /// Tap hit-tests secondary MVT routes within `radius_px` (e.g. 22px for a 44x44px tap box).
+    pub fn pick_mvt_routes(
+        &self,
+        screen_x: f32,
+        screen_y: f32,
+        radius_px: f32,
+    ) -> Vec<FfiEndureMvtRouteHit> {
+        self.engine()
+            .pick_mvt_routes(screen_x, screen_y, radius_px)
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    // ---- Phase 3B: Camera, Projection & Endure Preset Helpers ----
+
+    /// Returns the current camera snapshot `(latitude, longitude, zoom, bearing, pitch)`.
+    pub fn camera_state_snapshot(&self) -> FfiCameraSnapshot {
+        let (latitude, longitude, zoom, bearing, pitch) = self.engine().camera_state_snapshot();
+        FfiCameraSnapshot {
+            latitude,
+            longitude,
+            zoom,
+            bearing,
+            pitch,
+        }
+    }
+
+    /// Smoothly flies (or snaps when `duration_sec <= 0`) to frame the geographic bounding box
+    /// within the padded viewport, capped at `max_zoom`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_bounds(
+        &self,
+        south_lat: f64,
+        west_lng: f64,
+        north_lat: f64,
+        east_lng: f64,
+        pad_top: f32,
+        pad_left: f32,
+        pad_bottom: f32,
+        pad_right: f32,
+        max_zoom: f64,
+        duration_sec: f64,
+    ) {
+        self.engine().fit_bounds(
+            south_lat,
+            west_lng,
+            north_lat,
+            east_lng,
+            pad_top,
+            pad_left,
+            pad_bottom,
+            pad_right,
+            max_zoom,
+            duration_sec,
+        );
+    }
+
+    /// Projects geographic `(lng, lat)` in degrees to device screen pixels `(x, y)`.
+    pub fn project_coordinate(&self, lng: f64, lat: f64) -> Option<FfiScreenPoint> {
+        self.engine()
+            .project_coordinate(lng, lat)
+            .map(|(x, y)| FfiScreenPoint { x, y })
+    }
+
+    /// Unprojects device screen pixels `(screen_x, screen_y)` back to geographic `(lng, lat)` in degrees.
+    pub fn unproject_point(&self, screen_x: f32, screen_y: f32) -> Option<FfiGeoPoint2> {
+        self.engine()
+            .unproject_point(screen_x, screen_y)
+            .map(|(lng, lat)| FfiGeoPoint2 { lng, lat })
+    }
+
+    /// Enables or disables the automatic low-zoom 3D globe presentation.
+    pub fn set_globe_enabled(&self, enabled: bool) {
+        self.engine().set_globe_enabled(enabled);
+    }
+
+    /// Hot-swaps the active map style, scene colors, and label visibility to one of the
+    /// 4 built-in Endure `.imstyle` presets (`Light`, `Dark`, `AncientLight`, `AncientDark`).
+    pub fn set_endure_style_preset(&self, preset: FfiEndureStylePreset) {
+        let mut drawing = self.engine();
+        drawing.0.engine.set_endure_style_preset(preset.into());
+        let preset_labels = drawing.0.engine.label_settings();
+        drawing.0.file_labels = preset_labels.clone();
+        let labels = drawing.0.label_modifiers.over(&preset_labels);
+        drawing.0.engine.set_label_settings(labels);
     }
 
     /// Starts a smooth camera flight to `(lat, lon)` in degrees, `zoom`, `bearing` (radians),
@@ -1459,5 +2068,206 @@ mod tests {
         assert!(!wrapper.remove_instanced_batch("trees-0".to_owned()));
         assert!(wrapper.remove_ground_water_tile("water-0".to_owned()));
         assert!(wrapper.remove_procedural_building_tile("15/17089/11641".to_owned()));
+    }
+
+    #[test]
+    fn ffi_wrapper_exercises_all_phase_3b_2d_apis() {
+        let wrapper = make_offscreen_wrapper();
+        assert!(wrapper.set_camera_position(46.0207, 7.7491, 14.0, 0.0, 0.0));
+        wrapper.engine().set_frame_time(Some(1.0));
+
+        // Camera snapshot + project/unproject round-trip
+        let snap = wrapper.camera_state_snapshot();
+        assert!((snap.latitude - 46.0207).abs() < 1e-4);
+        assert!((snap.longitude - 7.7491).abs() < 1e-4);
+        assert!((snap.zoom - 14.0).abs() < 1e-4);
+
+        let pt = wrapper
+            .project_coordinate(7.7491, 46.0207)
+            .expect("center projects to screen");
+        assert!((pt.x - 80.0).abs() < 2.0);
+        assert!((pt.y - 80.0).abs() < 2.0);
+        let unproj = wrapper
+            .unproject_point(pt.x, pt.y)
+            .expect("center unprojects to geo");
+        assert!((unproj.lng - 7.7491).abs() < 1e-3);
+        assert!((unproj.lat - 46.0207).abs() < 1e-3);
+
+        // Clustering
+        let cluster_inputs = vec![
+            FfiClusterInputPoint { id: 1, lng: 7.7491, lat: 46.0207 },
+            FfiClusterInputPoint { id: 2, lng: 7.7492, lat: 46.0208 },
+            FfiClusterInputPoint { id: 3, lng: 8.5417, lat: 47.3769 },
+        ];
+        let low_zoom = wrapper.cluster_points_2d(cluster_inputs.clone(), 8.0, 50.0, 14.0);
+        assert_eq!(low_zoom.len(), 2);
+        assert!(low_zoom.iter().any(|c| c.is_cluster && c.count == 2));
+        let high_zoom = wrapper.cluster_points_2d(cluster_inputs, 16.0, 50.0, 14.0);
+        assert_eq!(high_zoom.len(), 3);
+        assert!(high_zoom.iter().all(|c| !c.is_cluster && c.count == 1));
+
+        // GPU 2D pins + hit-testing (direct and unified pick)
+        wrapper.set_pins_2d(vec![FfiEndurePin2D {
+            id: "pin-zermatt".to_owned(),
+            lng: 7.7491,
+            lat: 46.0207,
+            color_r: 0.9,
+            color_g: 0.2,
+            color_b: 0.2,
+            color_a: 1.0,
+            stroke_r: 1.0,
+            stroke_g: 1.0,
+            stroke_b: 1.0,
+            stroke_a: 1.0,
+            radius_px: 14.0,
+            stroke_px: 2.0,
+            is_cluster: false,
+            count: 1,
+            selected: true,
+            category: "trailhead".to_owned(),
+            title: "Zermatt".to_owned(),
+            subtitle: "Base".to_owned(),
+            draw_priority: 10,
+        }]);
+        assert!(wrapper.render() >= 0);
+        let pin_hit = wrapper.pick_pin_2d(pt.x, pt.y).expect("pin hit");
+        assert_eq!(pin_hit.id, "pin-zermatt");
+        assert_eq!(pin_hit.title, "Zermatt");
+        let unified_hit = wrapper.pick(pt.x, pt.y).expect("unified pick pin");
+        assert_eq!(unified_hit.kind, FfiEndurePickKind::Pin2D);
+        assert_eq!(unified_hit.tile_key, "pin-zermatt");
+        wrapper.set_pins_2d(vec![]);
+
+        // User location
+        wrapper.set_user_location(7.7491, 46.0207, 15.0, Some(90.0), true);
+        assert!(wrapper.needs_continuous_redraw());
+        assert!(wrapper.render() >= 0);
+        wrapper.set_user_location(7.7491, 46.0207, 15.0, None, false);
+
+        // 2D App vector layers: polygons, polylines, circles + hit-testing
+        wrapper.set_geojson_polygons_2d(
+            "layer-poly".to_owned(),
+            vec![FfiEndurePolygon2D {
+                id: "poly-1".to_owned(),
+                exterior: vec![
+                    FfiGeoPoint2 { lng: 7.745, lat: 46.018 },
+                    FfiGeoPoint2 { lng: 7.753, lat: 46.018 },
+                    FfiGeoPoint2 { lng: 7.753, lat: 46.023 },
+                    FfiGeoPoint2 { lng: 7.745, lat: 46.023 },
+                ],
+                holes: vec![],
+                fill_r: 0.2,
+                fill_g: 0.6,
+                fill_b: 0.9,
+                fill_a: 0.4,
+                stroke_r: 0.1,
+                stroke_g: 0.4,
+                stroke_b: 0.8,
+                stroke_a: 0.9,
+                stroke_width_px: 2.0,
+                z_order: 1,
+            }],
+        );
+        wrapper.set_polylines_2d(
+            "layer-line".to_owned(),
+            vec![FfiEndurePolyline2D {
+                id: "line-1".to_owned(),
+                points: vec![
+                    FfiGeoPoint2 { lng: 7.746, lat: 46.0207 },
+                    FfiGeoPoint2 { lng: 7.752, lat: 46.0207 },
+                ],
+                color_r: 1.0,
+                color_g: 0.4,
+                color_b: 0.1,
+                color_a: 1.0,
+                width_px: 4.0,
+                casing_r: 1.0,
+                casing_g: 1.0,
+                casing_b: 1.0,
+                casing_a: 1.0,
+                casing_width_px: 1.5,
+                z_order: 2,
+            }],
+        );
+        wrapper.set_circles_2d(
+            "layer-circle".to_owned(),
+            vec![FfiEndureCircle2D {
+                id: "circle-1".to_owned(),
+                lng: 7.7491,
+                lat: 46.0207,
+                radius_px: 12.0,
+                radius_m: 0.0,
+                fill_r: 0.1,
+                fill_g: 0.9,
+                fill_b: 0.4,
+                fill_a: 0.8,
+                stroke_r: 1.0,
+                stroke_g: 1.0,
+                stroke_b: 1.0,
+                stroke_a: 1.0,
+                stroke_px: 2.0,
+                z_order: 3,
+            }],
+        );
+        assert!(wrapper.render() >= 0);
+        let vec_hit = wrapper
+            .pick_vector_layer_2d(pt.x, pt.y, 16.0)
+            .expect("circle hit");
+        assert_eq!(vec_hit.layer_id, "layer-circle");
+        assert_eq!(vec_hit.feature_id, "circle-1");
+        assert_eq!(vec_hit.kind, FfiEndureVector2DKind::Circle);
+        assert!(wrapper.remove_vector_layer_2d("layer-circle".to_owned()));
+        assert!(!wrapper.remove_vector_layer_2d("layer-circle".to_owned()));
+        assert!(wrapper.remove_vector_layer_2d("layer-line".to_owned()));
+        assert!(wrapper.remove_vector_layer_2d("layer-poly".to_owned()));
+
+        // Raster overlay lifecycle
+        wrapper.set_raster_overlay(
+            "radar".to_owned(),
+            "file:///nonexistent/{z}/{x}/{y}.png".to_owned(),
+            0,
+            10,
+            0.7,
+            8.0,
+            12.0,
+            false,
+        );
+        assert!(wrapper.remove_raster_overlay("radar".to_owned()));
+        assert!(!wrapper.remove_raster_overlay("radar".to_owned()));
+
+        // MVT route overlay lifecycle
+        wrapper.set_mvt_route_overlay(
+            "routes".to_owned(),
+            "file:///nonexistent/{z}/{x}/{y}.pbf".to_owned(),
+            "routes".to_owned(),
+            4,
+            14,
+            false,
+            vec!["run".to_owned(), "hike".to_owned()],
+            vec!["route-42".to_owned()],
+        );
+        assert!(wrapper.refresh_mvt_route_overlay("routes".to_owned()));
+        assert!(wrapper.pick_mvt_routes(pt.x, pt.y, 22.0).is_empty());
+        assert!(wrapper.remove_mvt_route_overlay("routes".to_owned()));
+        assert!(!wrapper.remove_mvt_route_overlay("routes".to_owned()));
+
+        // fit_bounds (snap with duration_sec = 0.0)
+        wrapper.fit_bounds(46.01, 7.73, 46.04, 7.77, 16.0, 16.0, 16.0, 16.0, 16.0, 0.0);
+        let fitted = wrapper.camera_state_snapshot();
+        assert!((fitted.latitude - 46.025).abs() < 0.02);
+        assert!((fitted.longitude - 7.75).abs() < 0.02);
+
+        // Globe toggle & style presets
+        wrapper.set_globe_enabled(false);
+        wrapper.set_globe_enabled(true);
+        wrapper.set_endure_style_preset(FfiEndureStylePreset::AncientLight);
+        assert!(!wrapper.engine().scene_settings().trees.is_enabled);
+        wrapper.set_endure_style_preset(FfiEndureStylePreset::Dark);
+        assert!(wrapper.labels_enabled());
+        wrapper.set_endure_style_preset(FfiEndureStylePreset::AncientDark);
+        assert!(!wrapper.engine().scene_settings().trees.is_enabled);
+        wrapper.set_endure_style_preset(FfiEndureStylePreset::Light);
+        assert!(wrapper.labels_enabled());
+        assert!(wrapper.render() >= 0);
     }
 }

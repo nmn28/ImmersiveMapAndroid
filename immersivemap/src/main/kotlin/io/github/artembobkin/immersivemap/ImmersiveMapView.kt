@@ -21,12 +21,24 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.VelocityTracker
+import io.github.artembobkin.immersivemap.engine.FfiCameraSnapshot
+import io.github.artembobkin.immersivemap.engine.FfiClusterInputPoint
+import io.github.artembobkin.immersivemap.engine.FfiClusterOutput
+import io.github.artembobkin.immersivemap.engine.FfiEndureCircle2D
 import io.github.artembobkin.immersivemap.engine.FfiEndureDrapedRoute
 import io.github.artembobkin.immersivemap.engine.FfiEndureEnvironment
 import io.github.artembobkin.immersivemap.engine.FfiEndureInstance
+import io.github.artembobkin.immersivemap.engine.FfiEndureMvtRouteHit
 import io.github.artembobkin.immersivemap.engine.FfiEndureOverlayVolume
 import io.github.artembobkin.immersivemap.engine.FfiEndurePickResult
+import io.github.artembobkin.immersivemap.engine.FfiEndurePin2D
+import io.github.artembobkin.immersivemap.engine.FfiEndurePolygon2D
+import io.github.artembobkin.immersivemap.engine.FfiEndurePolyline2D
+import io.github.artembobkin.immersivemap.engine.FfiEndureStylePreset
+import io.github.artembobkin.immersivemap.engine.FfiEndureVector2DHit
 import io.github.artembobkin.immersivemap.engine.FfiEndureWeather
+import io.github.artembobkin.immersivemap.engine.FfiGeoPoint2
+import io.github.artembobkin.immersivemap.engine.FfiScreenPoint
 import io.github.artembobkin.immersivemap.engine.FfiTileCoord
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
@@ -101,6 +113,19 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      * loading (when `engine.reliefRevision()` increases after a frame).
      */
     var onReliefLoaded: (() -> Unit)? = null
+
+    /**
+     * Called on the main thread on a confirmed single tap with the view pixel
+     * coordinates `(screenX, screenY)` suitable for [pick], [pickPin2d],
+     * [pickVectorLayer2d], [pickMvtRoutes], and [unprojectPoint].
+     */
+    var onTap: ((screenX: Float, screenY: Float) -> Unit)? = null
+
+    /**
+     * Called on the main thread on a long press with the unprojected geographic
+     * coordinate `(lng, lat)` in degrees and the view pixel coordinates `(screenX, screenY)`.
+     */
+    var onLongPress: ((lng: Double, lat: Double, screenX: Float, screenY: Float) -> Unit)? = null
 
     /**
      * The style file the map is drawn by: [ImmersiveMapStyleFile.day],
@@ -224,6 +249,55 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val instances: List<FfiEndureInstance>,
     )
 
+    private data class PendingUserLocation2D(
+        val lng: Double,
+        val lat: Double,
+        val accuracyM: Float,
+        val headingDeg: Float?,
+        val visible: Boolean,
+    )
+
+    private class PendingVectorLayer2D(
+        var polygons: List<FfiEndurePolygon2D>? = null,
+        var polylines: List<FfiEndurePolyline2D>? = null,
+        var circles: List<FfiEndureCircle2D>? = null,
+    )
+
+    private data class PendingRasterOverlay(
+        val id: String,
+        val urlTemplate: String,
+        val minZoom: UByte,
+        val maxZoom: UByte,
+        val opacity: Float,
+        val fadeStartZoom: Float,
+        val fadeEndZoom: Float,
+        val visible: Boolean,
+    )
+
+    private data class PendingMvtRouteOverlay(
+        val id: String,
+        val urlTemplate: String,
+        val sourceLayer: String,
+        val minZoom: UByte,
+        val maxZoom: UByte,
+        val visible: Boolean,
+        val filterActivityTypes: List<String>,
+        val selectedRouteIds: List<String>,
+    )
+
+    private data class PendingFitBounds(
+        val southLat: Double,
+        val westLng: Double,
+        val northLat: Double,
+        val eastLng: Double,
+        val padTop: Float,
+        val padLeft: Float,
+        val padBottom: Float,
+        val padRight: Float,
+        val maxZoom: Double,
+        val durationSec: Double,
+    )
+
     /** Runtime overrides preserved across engine creations. Render thread only. */
     private var tileAddresses: TileSourceConfig? = null
     private var terrainSource: TileSourceConfig? = null
@@ -239,6 +313,14 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private var drapedRoutes: List<FfiEndureDrapedRoute>? = null
     private var overlayVolumes: List<FfiEndureOverlayVolume>? = null
     private var highlightedBuildingSeed: Float? = null
+    private var globeEnabledOverride: Boolean? = null
+    private var endureStylePreset: FfiEndureStylePreset? = null
+    private var pins2d: List<FfiEndurePin2D>? = null
+    private var userLocation2d: PendingUserLocation2D? = null
+    private val vectorLayers2d = LinkedHashMap<String, PendingVectorLayer2D>()
+    private val rasterOverlays = LinkedHashMap<String, PendingRasterOverlay>()
+    private val mvtRouteOverlays = LinkedHashMap<String, PendingMvtRouteOverlay>()
+    private var pendingFitBounds: PendingFitBounds? = null
 
     /** Heavy geometry uploads queued only while engine == null. Render thread only. */
     private val pendingSkinnedModels = LinkedHashMap<String, PendingSkinnedModel>()
@@ -455,10 +537,60 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         drapedRoutes?.let { made.setDrapedRoutes(it) }
         overlayVolumes?.let { made.setOverlayVolumes(it) }
         highlightedBuildingSeed?.let { made.setHighlightedBuildingSeed(it) }
+        globeEnabledOverride?.let { made.setGlobeEnabled(it) }
+        endureStylePreset?.let { made.setEndureStylePreset(it) }
+        pins2d?.let { made.setPins2d(it) }
+        userLocation2d?.let { u ->
+            made.setUserLocation(u.lng, u.lat, u.accuracyM, u.headingDeg, u.visible)
+        }
+        for ((layerId, layer) in vectorLayers2d) {
+            layer.polygons?.let { made.setGeojsonPolygons2d(layerId, it) }
+            layer.polylines?.let { made.setPolylines2d(layerId, it) }
+            layer.circles?.let { made.setCircles2d(layerId, it) }
+        }
+        for (overlay in rasterOverlays.values) {
+            made.setRasterOverlay(
+                overlay.id,
+                overlay.urlTemplate,
+                overlay.minZoom,
+                overlay.maxZoom,
+                overlay.opacity,
+                overlay.fadeStartZoom,
+                overlay.fadeEndZoom,
+                overlay.visible,
+            )
+        }
+        for (overlay in mvtRouteOverlays.values) {
+            made.setMvtRouteOverlay(
+                overlay.id,
+                overlay.urlTemplate,
+                overlay.sourceLayer,
+                overlay.minZoom,
+                overlay.maxZoom,
+                overlay.visible,
+                overlay.filterActivityTypes,
+                overlay.selectedRouteIds,
+            )
+        }
         lastReliefRevision = made.reliefRevision()
         pendingCamera?.let { camera ->
             made.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
             pendingCamera = null
+        }
+        pendingFitBounds?.let { b ->
+            made.fitBounds(
+                b.southLat,
+                b.westLng,
+                b.northLat,
+                b.eastLng,
+                b.padTop,
+                b.padLeft,
+                b.padBottom,
+                b.padRight,
+                b.maxZoom,
+                b.durationSec,
+            )
+            pendingFitBounds = null
         }
         // A new engine has the file's labels: it takes what the app's code set over them.
         if (labelsEnabled != null || labelLanguage != null) made.setLabels(labelsEnabled, labelLanguage)
@@ -650,6 +782,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     fun setCameraPosition(latitude: Double, longitude: Double, zoom: Double, bearing: Double = 0.0, pitch: Double = 0.0) {
         val camera = doubleArrayOf(latitude, longitude, zoom, bearing, pitch)
         render.post {
+            pendingFitBounds = null
             val engine = engine
             if (engine == null) {
                 pendingCamera = camera
@@ -673,6 +806,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         durationSec: Double = 1.0,
     ) {
         render.post {
+            pendingFitBounds = null
             val current = engine
             if (current == null) {
                 pendingCamera = doubleArrayOf(latitude, longitude, zoom, bearing, pitch)
@@ -1295,6 +1429,291 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Returns true when dynamic weather, water, wind sway, active routes, or label fades require continuous redraws. */
     fun needsContinuousRedraw(): Boolean = queryEngine(false) { it.needsContinuousRedraw() }
 
+    // Phase 3B: 2D GPU Pins, Clustering, User Location, App Vector Layers, Raster & MVT Overlays, Camera & Presets
+
+    /** Replaces the active set of GPU-rendered 2D screen-space pins & clusters. */
+    fun setPins2d(pins: List<FfiEndurePin2D>) {
+        val copy = pins.toList()
+        render.post {
+            pins2d = copy
+            engine?.setPins2d(copy)
+        }
+        requestFrame()
+    }
+
+    /** Clusters geographic points deterministically using Mercator pixel-grid greedy clustering. */
+    fun clusterPoints2d(
+        points: List<FfiClusterInputPoint>,
+        zoom: Double,
+        radiusPx: Double = 50.0,
+        maxZoom: Double = 14.0,
+    ): List<FfiClusterOutput> =
+        queryEngine(emptyList()) { it.clusterPoints2d(points, zoom, radiusPx, maxZoom) }
+
+    /** Hit-tests GPU 2D pins at `(screenX, screenY)` in device pixels. */
+    fun pickPin2d(screenX: Float, screenY: Float): FfiEndurePin2D? =
+        queryEngine(null) { it.pickPin2d(screenX, screenY) }
+
+    /** Updates the live user-location blue dot, pulsing accuracy ring, and compass heading cone. */
+    fun setUserLocation(
+        lng: Double,
+        lat: Double,
+        accuracyM: Float,
+        headingDeg: Float? = null,
+        visible: Boolean = true,
+    ) {
+        val state = PendingUserLocation2D(lng, lat, accuracyM, headingDeg, visible)
+        render.post {
+            userLocation2d = state
+            engine?.setUserLocation(lng, lat, accuracyM, headingDeg, visible)
+        }
+        requestFrame()
+    }
+
+    /** Sets GeoJSON polygons (exterior + holes) for [layerId]. */
+    fun setGeojsonPolygons2d(layerId: String, polygons: List<FfiEndurePolygon2D>) {
+        val copy = polygons.toList()
+        render.post {
+            vectorLayers2d.getOrPut(layerId) { PendingVectorLayer2D() }.polygons = copy
+            engine?.setGeojsonPolygons2d(layerId, copy)
+        }
+        requestFrame()
+    }
+
+    /** Sets mitered 2D polylines (with optional casing) for [layerId]. */
+    fun setPolylines2d(layerId: String, polylines: List<FfiEndurePolyline2D>) {
+        val copy = polylines.toList()
+        render.post {
+            vectorLayers2d.getOrPut(layerId) { PendingVectorLayer2D() }.polylines = copy
+            engine?.setPolylines2d(layerId, copy)
+        }
+        requestFrame()
+    }
+
+    /** Sets 2D circles/discs (screen-pixel or ground-metre radius) for [layerId]. */
+    fun setCircles2d(layerId: String, circles: List<FfiEndureCircle2D>) {
+        val copy = circles.toList()
+        render.post {
+            vectorLayers2d.getOrPut(layerId) { PendingVectorLayer2D() }.circles = copy
+            engine?.setCircles2d(layerId, copy)
+        }
+        requestFrame()
+    }
+
+    /** Removes a 2D vector overlay layer by ID. */
+    fun removeVectorLayer2d(layerId: String) {
+        render.post {
+            vectorLayers2d.remove(layerId)
+            engine?.removeVectorLayer2d(layerId)
+        }
+        requestFrame()
+    }
+
+    /** Hit-tests 2D app vector layers (circles -> polylines -> polygons) at `(screenX, screenY)`. */
+    fun pickVectorLayer2d(
+        screenX: Float,
+        screenY: Float,
+        radiusPx: Float = 22f,
+    ): FfiEndureVector2DHit? =
+        queryEngine(null) { it.pickVectorLayer2d(screenX, screenY, radiusPx) }
+
+    /** Configures or updates an external `{z}/{x}/{y}` raster tile overlay. */
+    fun setRasterOverlay(
+        id: String,
+        urlTemplate: String,
+        minZoom: Int,
+        maxZoom: Int,
+        opacity: Float = 1f,
+        fadeStartZoom: Float = 0f,
+        fadeEndZoom: Float = 0f,
+        visible: Boolean = true,
+    ) {
+        val minZ = minZoom.coerceIn(0, 255).toUByte()
+        val maxZ = maxZoom.coerceIn(0, 255).toUByte()
+        val config = PendingRasterOverlay(
+            id = id,
+            urlTemplate = urlTemplate,
+            minZoom = minZ,
+            maxZoom = maxZ,
+            opacity = opacity,
+            fadeStartZoom = fadeStartZoom,
+            fadeEndZoom = fadeEndZoom,
+            visible = visible,
+        )
+        render.post {
+            rasterOverlays[id] = config
+            engine?.setRasterOverlay(
+                id,
+                urlTemplate,
+                minZ,
+                maxZ,
+                opacity,
+                fadeStartZoom,
+                fadeEndZoom,
+                visible,
+            )
+        }
+        requestFrame()
+    }
+
+    /** Removes an external raster tile overlay and releases its cached GPU tiles. */
+    fun removeRasterOverlay(id: String) {
+        render.post {
+            rasterOverlays.remove(id)
+            engine?.removeRasterOverlay(id)
+        }
+        requestFrame()
+    }
+
+    /** Configures or updates a secondary MVT route vector tile overlay. */
+    fun setMvtRouteOverlay(
+        id: String,
+        urlTemplate: String,
+        sourceLayer: String,
+        minZoom: Int,
+        maxZoom: Int,
+        visible: Boolean = true,
+        filterActivityTypes: List<String> = emptyList(),
+        selectedRouteIds: List<String> = emptyList(),
+    ) {
+        val minZ = minZoom.coerceIn(0, 255).toUByte()
+        val maxZ = maxZoom.coerceIn(0, 255).toUByte()
+        val filtersCopy = filterActivityTypes.toList()
+        val selectedCopy = selectedRouteIds.toList()
+        val config = PendingMvtRouteOverlay(
+            id = id,
+            urlTemplate = urlTemplate,
+            sourceLayer = sourceLayer,
+            minZoom = minZ,
+            maxZoom = maxZ,
+            visible = visible,
+            filterActivityTypes = filtersCopy,
+            selectedRouteIds = selectedCopy,
+        )
+        render.post {
+            mvtRouteOverlays[id] = config
+            engine?.setMvtRouteOverlay(
+                id,
+                urlTemplate,
+                sourceLayer,
+                minZ,
+                maxZ,
+                visible,
+                filtersCopy,
+                selectedCopy,
+            )
+        }
+        requestFrame()
+    }
+
+    /** Clears cached tiles for an MVT route overlay so it re-fetches fresh tiles on next frame. */
+    fun refreshMvtRouteOverlay(id: String) {
+        render.post { engine?.refreshMvtRouteOverlay(id) }
+        requestFrame()
+    }
+
+    /** Removes a secondary MVT route overlay by ID. */
+    fun removeMvtRouteOverlay(id: String) {
+        render.post {
+            mvtRouteOverlays.remove(id)
+            engine?.removeMvtRouteOverlay(id)
+        }
+        requestFrame()
+    }
+
+    /** Tap hit-tests secondary MVT routes within [radiusPx] (device pixels). */
+    fun pickMvtRoutes(
+        screenX: Float,
+        screenY: Float,
+        radiusPx: Float = 22f,
+    ): List<FfiEndureMvtRouteHit> =
+        queryEngine(emptyList()) { it.pickMvtRoutes(screenX, screenY, radiusPx) }
+
+    /** Returns the current camera snapshot `(latitude, longitude, zoom, bearing, pitch)`, or null before init. */
+    fun cameraStateSnapshot(): FfiCameraSnapshot? =
+        queryEngine(null) { it.cameraStateSnapshot() }
+
+    /**
+     * Smoothly flies (or snaps when [durationSec] <= 0) to frame the geographic bounding box
+     * within the padded viewport, capped at [maxZoom].
+     */
+    fun fitBounds(
+        southLat: Double,
+        westLng: Double,
+        northLat: Double,
+        eastLng: Double,
+        padTop: Float = 0f,
+        padLeft: Float = 0f,
+        padBottom: Float = 0f,
+        padRight: Float = 0f,
+        maxZoom: Double = 18.0,
+        durationSec: Double = 0.6,
+    ) {
+        val bounds = PendingFitBounds(
+            southLat = southLat,
+            westLng = westLng,
+            northLat = northLat,
+            eastLng = eastLng,
+            padTop = padTop,
+            padLeft = padLeft,
+            padBottom = padBottom,
+            padRight = padRight,
+            maxZoom = maxZoom,
+            durationSec = durationSec,
+        )
+        render.post {
+            pendingCamera = null
+            val current = engine
+            if (current == null) {
+                pendingFitBounds = bounds
+            } else {
+                pendingFitBounds = null
+                current.fitBounds(
+                    southLat,
+                    westLng,
+                    northLat,
+                    eastLng,
+                    padTop,
+                    padLeft,
+                    padBottom,
+                    padRight,
+                    maxZoom,
+                    durationSec,
+                )
+            }
+        }
+        requestFrame()
+    }
+
+    /** Projects geographic `(lng, lat)` in degrees to device screen pixels `(x, y)`. */
+    fun projectCoordinate(lng: Double, lat: Double): FfiScreenPoint? =
+        queryEngine(null) { it.projectCoordinate(lng, lat) }
+
+    /** Unprojects device screen pixels `(screenX, screenY)` back to geographic `(lng, lat)` in degrees. */
+    fun unprojectPoint(screenX: Float, screenY: Float): FfiGeoPoint2? =
+        queryEngine(null) { it.unprojectPoint(screenX, screenY) }
+
+    /** Enables or disables the automatic low-zoom 3D globe presentation. */
+    fun setGlobeEnabled(enabled: Boolean) {
+        render.post {
+            globeEnabledOverride = enabled
+            engine?.setGlobeEnabled(enabled)
+        }
+        requestFrame()
+    }
+
+    /**
+     * Hot-swaps the active map style, scene colors, and label visibility to one of the
+     * 4 built-in Endure presets (`LIGHT`, `DARK`, `ANCIENT_LIGHT`, `ANCIENT_DARK`).
+     */
+    fun setEndureStylePreset(preset: FfiEndureStylePreset) {
+        render.post {
+            endureStylePreset = preset
+            engine?.setEndureStylePreset(preset)
+        }
+        requestFrame()
+    }
+
     /** Runs a call on the render thread against the engine, when there is one, and asks for a frame. */
     private fun command(call: (ImmersiveMapEngine) -> Unit) {
         render.post { engine?.let(call) }
@@ -1345,6 +1764,24 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         override fun onDown(event: MotionEvent): Boolean {
             scrolledSinceDown = false
             return true
+        }
+
+        override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
+            if (!scrolledSinceDown && !secondFingerSinceDown) {
+                onTap?.invoke(event.x, event.y)
+            }
+            return true
+        }
+
+        override fun onLongPress(event: MotionEvent) {
+            if (scrolledSinceDown || secondFingerSinceDown) return
+            val listener = onLongPress ?: return
+            val screenX = event.x
+            val screenY = event.y
+            render.post {
+                val geo = engine?.unprojectPoint(screenX, screenY) ?: return@post
+                post { listener(geo.lng, geo.lat, screenX, screenY) }
+            }
         }
 
         /** The second tap's release flies one level in toward it, as on the web, unless the finger dragged. */
