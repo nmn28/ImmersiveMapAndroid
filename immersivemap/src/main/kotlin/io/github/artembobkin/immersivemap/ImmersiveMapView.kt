@@ -21,6 +21,13 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.VelocityTracker
+import io.github.artembobkin.immersivemap.engine.FfiEndureDrapedRoute
+import io.github.artembobkin.immersivemap.engine.FfiEndureEnvironment
+import io.github.artembobkin.immersivemap.engine.FfiEndureInstance
+import io.github.artembobkin.immersivemap.engine.FfiEndureOverlayVolume
+import io.github.artembobkin.immersivemap.engine.FfiEndurePickResult
+import io.github.artembobkin.immersivemap.engine.FfiEndureWeather
+import io.github.artembobkin.immersivemap.engine.FfiTileCoord
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
 import java.io.IOException
@@ -36,9 +43,9 @@ import kotlin.math.atan2
  * that is the only one to call the engine, and the gestures.
  *
  * Rendering is on demand: nothing is drawn until something asks for a
- * frame (a gesture, a camera command, the surface changing), and then one
- * frame is drawn at the display's next vsync. A change that should show
- * must call [requestFrame].
+ * frame (a gesture, a camera command, the surface changing, continuous
+ * rendering, or dynamic Endure world effects), and then one frame is drawn
+ * at the display's next vsync. A change that should show must call [requestFrame].
  *
  * Every setting of the map is a style file's ([styleFile]): the view holds
  * no value of its own, and with no file, or one that cannot be read, it
@@ -46,6 +53,25 @@ import kotlin.math.atan2
  */
 class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = null) :
     SurfaceView(context, attrs), SurfaceHolder.Callback {
+
+    /**
+     * Called on the render thread right before each frame advances animations
+     * and renders, with the elapsed seconds since engine creation.
+     */
+    @Volatile
+    var onBeforeFrame: ((frameTimeSeconds: Double) -> Unit)? = null
+
+    /**
+     * When true, requests a new frame on every vsync even while no camera
+     * animation, label fade, or dynamic Endure weather/water effect is active.
+     */
+    @Volatile
+    var continuousRendering: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value) requestFrame()
+        }
 
     /** Called on the main thread after a frame, with the number of tiles it drew. */
     var onFrame: ((tiles: Int) -> Unit)? = null
@@ -97,6 +123,14 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private var engine: ImmersiveMapEngine? = null
     private var frameRequested = false
 
+    /**
+     * Monotonic `System.nanoTime()` origin captured right when `ImmersiveMapEngine`
+     * is created so `advanceAnimations`, `doubleTapZoom`, `endPanWithVelocity`,
+     * and Rust `fly_to` (which uses `MapEngine::started.elapsed()`) share one clock.
+     */
+    @Volatile
+    private var engineStartNanos: Long = System.nanoTime()
+
     /** Whether the frame asked for is a delayed one (tiles loading), which a request for the next vsync replaces. */
     private var frameDelayed = false
     private val density = resources.displayMetrics.density
@@ -133,13 +167,86 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val onError: ((String) -> Unit)? = null,
     )
 
+    private class PendingSceneModel(
+        val id: Int,
+        val glbBytes: ByteArray,
+        var longitude: Double,
+        var latitude: Double,
+        var elevationM: Float,
+        var bearingDeg: Float,
+        var pitchDeg: Float,
+        var rollDeg: Float,
+        var scale: Float,
+        var visible: Boolean,
+        var jointMatrices: FloatArray? = null,
+        val onError: ((String) -> Unit)? = null,
+    )
+
+    private class BuildingTexturesConfig(
+        val paletteRgba: ByteArray,
+        val palWidth: UInt,
+        val palHeight: UInt,
+        val facadeRgba: ByteArray,
+        val facWidth: UInt,
+        val facHeight: UInt,
+    )
+
+    private class PendingBuildingTile(
+        val key: String,
+        val tileLat: Double,
+        val tileLng: Double,
+        val vertices: FloatArray,
+        val opaqueIndices: IntArray,
+        val contactIndices: IntArray,
+        val byteBudgetBytes: ULong,
+    )
+
+    private class PendingWaterTile(
+        val key: String,
+        val tileLat: Double,
+        val tileLng: Double,
+        val vertices: FloatArray,
+        val indices: IntArray,
+    )
+
+    private class PendingInstancedMesh(
+        val assetId: String,
+        val vertices: FloatArray,
+        val indices: IntArray,
+        val textureRgba: ByteArray?,
+        val texWidth: UInt,
+        val texHeight: UInt,
+    )
+
+    private class PendingInstancedBatch(
+        val batchKey: String,
+        val assetId: String,
+        val instances: List<FfiEndureInstance>,
+    )
+
     /** Runtime overrides preserved across engine creations. Render thread only. */
     private var tileAddresses: TileSourceConfig? = null
     private var terrainSource: TileSourceConfig? = null
     private var groundReliefEnabled: Boolean? = null
     private var modelArchiveUrl: String? = null
     private var hasModelArchiveOverride = false
+    private var hiddenBuildingIds: List<ULong>? = null
+    private var proceduralCoveredTiles: List<FfiTileCoord>? = null
+    private var shadowsEnabledOverride: Boolean? = null
+    private var endureEnvironment: FfiEndureEnvironment? = null
+    private var buildingTextures: BuildingTexturesConfig? = null
+    private var weatherState: FfiEndureWeather? = null
+    private var drapedRoutes: List<FfiEndureDrapedRoute>? = null
+    private var overlayVolumes: List<FfiEndureOverlayVolume>? = null
+    private var highlightedBuildingSeed: Float? = null
+
+    /** Heavy geometry uploads queued only while engine == null. Render thread only. */
     private val pendingSkinnedModels = LinkedHashMap<String, PendingSkinnedModel>()
+    private val pendingSceneModels = LinkedHashMap<Int, PendingSceneModel>()
+    private val pendingBuildingTiles = LinkedHashMap<String, PendingBuildingTile>()
+    private val pendingWaterTiles = LinkedHashMap<String, PendingWaterTile>()
+    private val pendingInstancedMeshes = LinkedHashMap<String, PendingInstancedMesh>()
+    private val pendingInstancedBatches = LinkedHashMap<String, PendingInstancedBatch>()
 
     /** Last seen ground relief revision. Render thread only. */
     private var lastReliefRevision: ULong = 0UL
@@ -155,11 +262,16 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** The credits last handed to [onCredits]. Render thread only. */
     private var credits: List<String>? = null
 
+    private fun engineNowSeconds(nowNanos: Long = System.nanoTime()): Double =
+        (nowNanos - engineStartNanos).coerceAtLeast(0L) / NANOS_PER_SECOND
+
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         frameRequested = false
         engine?.let { engine ->
+            val nowSeconds = engineNowSeconds(frameTimeNanos)
+            onBeforeFrame?.invoke(nowSeconds)
             // An animation moves the camera to the frame's time, and asks for the next frame while it goes on.
-            val animating = engine.advanceAnimations(frameTimeNanos / NANOS_PER_SECOND)
+            val animating = engine.advanceAnimations(nowSeconds)
             val tiles = engine.render()
             onFrame?.let { listener -> post { listener(tiles) } }
             val reliefRevision = engine.reliefRevision()
@@ -172,8 +284,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 credits = now
                 post { onCredits?.invoke(now) }
             }
-            // A camera animation or a label fade goes on at the next vsync.
-            if (animating || engine.isFading()) {
+            // A camera animation, explicit continuous mode, dynamic Endure world effects, or label fade goes on at the next vsync.
+            if (animating || continuousRendering || engine.needsContinuousRedraw() || engine.isFading()) {
                 requestFrame()
             } else if (engine.isLoading()) {
                 // Tiles are on their way: a frame a little later takes in the ones that landed.
@@ -316,6 +428,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             null
         }
         val made = engine ?: return
+        engineStartNanos = System.nanoTime()
         report(null)
         val reliefEnabled = groundReliefEnabled
         if (reliefEnabled != null && (terrainConfig == null || !reliefEnabled)) {
@@ -324,6 +437,24 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         if (hasModelArchiveOverride) {
             made.setModelArchive(modelArchiveUrl)
         }
+        hiddenBuildingIds?.let { made.setHiddenBuildingIds(it) }
+        proceduralCoveredTiles?.let { made.setProceduralCoveredTiles(it) }
+        shadowsEnabledOverride?.let { made.setShadowsEnabled(it) }
+        endureEnvironment?.let { made.setEndureEnvironment(it) }
+        buildingTextures?.let { tex ->
+            made.setProceduralBuildingTextures(
+                tex.paletteRgba,
+                tex.palWidth,
+                tex.palHeight,
+                tex.facadeRgba,
+                tex.facWidth,
+                tex.facHeight,
+            )
+        }
+        weatherState?.let { made.setWeatherState(it) }
+        drapedRoutes?.let { made.setDrapedRoutes(it) }
+        overlayVolumes?.let { made.setOverlayVolumes(it) }
+        highlightedBuildingSeed?.let { made.setHighlightedBuildingSeed(it) }
         lastReliefRevision = made.reliefRevision()
         pendingCamera?.let { camera ->
             made.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
@@ -360,6 +491,92 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                     val reason = failure.message ?: failure.toString()
                     model.onError?.let { callback -> post { callback(reason) } }
                 }
+            }
+        }
+        if (pendingSceneModels.isNotEmpty()) {
+            val models = pendingSceneModels.values.toList()
+            pendingSceneModels.clear()
+            for (model in models) {
+                try {
+                    made.setSceneModelFromGlb(
+                        model.id.toUInt(),
+                        model.glbBytes,
+                        model.longitude,
+                        model.latitude,
+                        model.elevationM,
+                        model.bearingDeg,
+                        model.pitchDeg,
+                        model.rollDeg,
+                        model.scale,
+                        model.visible,
+                    )
+                    model.jointMatrices?.let { matrices ->
+                        made.updateSceneModel(
+                            model.id.toUInt(),
+                            model.longitude,
+                            model.latitude,
+                            model.elevationM,
+                            model.bearingDeg,
+                            model.pitchDeg,
+                            model.rollDeg,
+                            model.scale,
+                            model.visible,
+                            matrices.asList(),
+                        )
+                    }
+                } catch (failure: MapEngineException) {
+                    val reason = failure.message ?: failure.toString()
+                    model.onError?.let { callback -> post { callback(reason) } }
+                }
+            }
+        }
+        if (pendingBuildingTiles.isNotEmpty()) {
+            val tiles = pendingBuildingTiles.values.toList()
+            pendingBuildingTiles.clear()
+            for (tile in tiles) {
+                made.upsertProceduralBuildingTile(
+                    tile.key,
+                    tile.tileLat,
+                    tile.tileLng,
+                    tile.vertices.asList(),
+                    tile.opaqueIndices.map(Int::toUInt),
+                    tile.contactIndices.map(Int::toUInt),
+                    tile.byteBudgetBytes,
+                )
+            }
+        }
+        if (pendingWaterTiles.isNotEmpty()) {
+            val tiles = pendingWaterTiles.values.toList()
+            pendingWaterTiles.clear()
+            for (tile in tiles) {
+                made.upsertGroundWaterTile(
+                    tile.key,
+                    tile.tileLat,
+                    tile.tileLng,
+                    tile.vertices.asList(),
+                    tile.indices.map(Int::toUInt),
+                )
+            }
+        }
+        if (pendingInstancedMeshes.isNotEmpty()) {
+            val meshes = pendingInstancedMeshes.values.toList()
+            pendingInstancedMeshes.clear()
+            for (mesh in meshes) {
+                made.registerInstancedMesh(
+                    mesh.assetId,
+                    mesh.vertices.asList(),
+                    mesh.indices.map(Int::toUInt),
+                    mesh.textureRgba,
+                    mesh.texWidth,
+                    mesh.texHeight,
+                )
+            }
+        }
+        if (pendingInstancedBatches.isNotEmpty()) {
+            val batches = pendingInstancedBatches.values.toList()
+            pendingInstancedBatches.clear()
+            for (batch in batches) {
+                made.setInstancedBatch(batch.batchKey, batch.assetId, batch.instances)
             }
         }
     }
@@ -406,6 +623,29 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
     }
 
+    /** Executes a synchronous read query on the render thread without deadlocking if already on it. */
+    private fun <T> queryEngine(defaultValue: T, call: (ImmersiveMapEngine) -> T): T {
+        if (Looper.myLooper() == renderThread.looper) {
+            return engine?.let(call) ?: defaultValue
+        }
+        var result: T = defaultValue
+        val done = CountDownLatch(1)
+        val posted = render.post {
+            try {
+                result = engine?.let(call) ?: defaultValue
+            } finally {
+                done.countDown()
+            }
+        }
+        if (!posted) return defaultValue
+        try {
+            done.await()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return result
+    }
+
     /** Puts the camera at a latitude and longitude in degrees, the bearing and the pitch in radians. */
     fun setCameraPosition(latitude: Double, longitude: Double, zoom: Double, bearing: Double = 0.0, pitch: Double = 0.0) {
         val camera = doubleArrayOf(latitude, longitude, zoom, bearing, pitch)
@@ -415,6 +655,29 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 pendingCamera = camera
             } else {
                 engine.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
+            }
+        }
+        requestFrame()
+    }
+
+    /**
+     * Starts a smooth camera flight to `(latitude, longitude)` in degrees, [zoom],
+     * [bearing] (radians), [pitch] (radians), over [durationSec] seconds.
+     */
+    fun flyTo(
+        latitude: Double,
+        longitude: Double,
+        zoom: Double,
+        bearing: Double = 0.0,
+        pitch: Double = 0.0,
+        durationSec: Double = 1.0,
+    ) {
+        render.post {
+            val current = engine
+            if (current == null) {
+                pendingCamera = doubleArrayOf(latitude, longitude, zoom, bearing, pitch)
+            } else {
+                current.flyTo(latitude, longitude, zoom, bearing, pitch, durationSec)
             }
         }
         requestFrame()
@@ -505,31 +768,59 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         requestFrame()
     }
 
+    /** Number of 3D model tiles drawn in the most recent frame. */
+    fun modelTileDrawnCount(): Int = queryEngine(0) { it.modelTileDrawnCount().toInt() }
+
+    /**
+     * Suppresses plain extruded buildings for the given OSM IDs (raw 44-bit or Protomaps feature IDs).
+     */
+    fun setHiddenBuildingIds(ids: List<Long>) {
+        val copy = ids.map(Long::toULong)
+        render.post {
+            hiddenBuildingIds = copy
+            engine?.setHiddenBuildingIds(copy)
+        }
+        requestFrame()
+    }
+
+    /**
+     * Suppresses plain extruded buildings atomically for every `(z, x, y)` tile covered by
+     * procedural Endure buildings (including z15 children of z14 quartered tiles).
+     */
+    fun setProceduralCoveredTiles(tiles: List<FfiTileCoord>) {
+        val copy = tiles.toList()
+        render.post {
+            proceduralCoveredTiles = copy
+            engine?.setProceduralCoveredTiles(copy)
+        }
+        requestFrame()
+    }
+
+    /**
+     * Returns the sorted, deduplicated 44-bit OSM IDs currently replaced by drawn 3D model tiles
+     * so the client can skip them when generating procedural building meshes or props.
+     */
+    fun modelArchiveReplacedOsmIds(): List<Long> =
+        queryEngine(emptyList()) { it.modelArchiveReplacedOsmIds().map(ULong::toLong) }
+
+    /** Enables or disables 2-cascade directional CSM shadows. */
+    fun setShadowsEnabled(enabled: Boolean) {
+        render.post {
+            shadowsEnabledOverride = enabled
+            engine?.setShadowsEnabled(enabled)
+        }
+        requestFrame()
+    }
+
+    /** Whether 2-cascade directional CSM shadows are enabled. */
+    fun shadowsEnabled(): Boolean = queryEngine(false) { it.shadowsEnabled() }
+
     /**
      * Bilinearly samples terrain elevation in metres at `(longitude, latitude)`
      * from the finest loaded relief tile, or null if no relief tile covers the point yet.
      */
-    fun elevation(longitude: Double, latitude: Double): Double? {
-        if (Looper.myLooper() == renderThread.looper) {
-            return engine?.elevation(longitude, latitude)?.toDouble()
-        }
-        var result: Double? = null
-        val done = CountDownLatch(1)
-        val posted = render.post {
-            try {
-                result = engine?.elevation(longitude, latitude)?.toDouble()
-            } finally {
-                done.countDown()
-            }
-        }
-        if (!posted) return null
-        try {
-            done.await()
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
-        return result
-    }
+    fun elevation(longitude: Double, latitude: Double): Double? =
+        queryEngine(null) { it.elevation(longitude, latitude)?.toDouble() }
 
     /**
      * Registers or replaces a skinned GLB 3D scene model anchored at `(longitude, latitude, altitudeM)`.
@@ -545,12 +836,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         scale: Float,
         onError: ((String) -> Unit)? = null,
     ) {
+        val bytesCopy = glbBytes.copyOf()
         render.post {
             val current = engine
             if (current == null) {
                 pendingSkinnedModels[id] = PendingSkinnedModel(
                     id = id,
-                    glbBytes = glbBytes,
+                    glbBytes = bytesCopy,
                     longitude = longitude,
                     latitude = latitude,
                     altitudeM = altitudeM,
@@ -561,7 +853,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             } else {
                 pendingSkinnedModels.remove(id)
                 try {
-                    current.setSkinnedModelFromGlb(id, glbBytes, longitude, latitude, altitudeM, bearingDeg, scale)
+                    current.setSkinnedModelFromGlb(id, bytesCopy, longitude, latitude, altitudeM, bearingDeg, scale)
                 } catch (failure: MapEngineException) {
                     val reason = failure.message ?: failure.toString()
                     onError?.let { callback -> post { callback(reason) } }
@@ -611,6 +903,397 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
         requestFrame()
     }
+
+    /**
+     * Registers or replaces a static or skinned GLB scene model by numeric [id]
+     * with full geographic placement, orientation (`bearingDeg`, `pitchDeg`, `rollDeg`),
+     * uniform [scale], and [visible] flag.
+     */
+    fun setSceneModelFromGlb(
+        id: Int,
+        glbBytes: ByteArray,
+        longitude: Double,
+        latitude: Double,
+        elevationM: Float = 0f,
+        bearingDeg: Float = 0f,
+        pitchDeg: Float = 0f,
+        rollDeg: Float = 0f,
+        scale: Float = 1f,
+        visible: Boolean = true,
+        onError: ((String) -> Unit)? = null,
+    ) {
+        val bytesCopy = glbBytes.copyOf()
+        render.post {
+            val current = engine
+            if (current == null) {
+                pendingSceneModels[id] = PendingSceneModel(
+                    id = id,
+                    glbBytes = bytesCopy,
+                    longitude = longitude,
+                    latitude = latitude,
+                    elevationM = elevationM,
+                    bearingDeg = bearingDeg,
+                    pitchDeg = pitchDeg,
+                    rollDeg = rollDeg,
+                    scale = scale,
+                    visible = visible,
+                    onError = onError,
+                )
+            } else {
+                pendingSceneModels.remove(id)
+                try {
+                    current.setSceneModelFromGlb(
+                        id.toUInt(),
+                        bytesCopy,
+                        longitude,
+                        latitude,
+                        elevationM,
+                        bearingDeg,
+                        pitchDeg,
+                        rollDeg,
+                        scale,
+                        visible,
+                    )
+                } catch (failure: MapEngineException) {
+                    val reason = failure.message ?: failure.toString()
+                    onError?.let { callback -> post { callback(reason) } }
+                }
+            }
+        }
+        requestFrame()
+    }
+
+    /**
+     * Updates a numeric-ID static or skinned scene model's pose, visibility, and optional joint matrices.
+     */
+    fun updateSceneModel(
+        id: Int,
+        longitude: Double,
+        latitude: Double,
+        elevationM: Float = 0f,
+        bearingDeg: Float = 0f,
+        pitchDeg: Float = 0f,
+        rollDeg: Float = 0f,
+        scale: Float = 1f,
+        visible: Boolean = true,
+        jointMatrices: FloatArray? = null,
+    ) {
+        val matrices = jointMatrices?.copyOf()
+        render.post {
+            val current = engine
+            if (current == null) {
+                pendingSceneModels[id]?.let { pending ->
+                    pending.longitude = longitude
+                    pending.latitude = latitude
+                    pending.elevationM = elevationM
+                    pending.bearingDeg = bearingDeg
+                    pending.pitchDeg = pitchDeg
+                    pending.rollDeg = rollDeg
+                    pending.scale = scale
+                    pending.visible = visible
+                    if (matrices != null) pending.jointMatrices = matrices
+                }
+            } else {
+                current.updateSceneModel(
+                    id.toUInt(),
+                    longitude,
+                    latitude,
+                    elevationM,
+                    bearingDeg,
+                    pitchDeg,
+                    rollDeg,
+                    scale,
+                    visible,
+                    matrices?.asList(),
+                )
+            }
+        }
+        requestFrame()
+    }
+
+    /** Toggles visibility of a numeric-ID scene model. */
+    fun setSceneModelVisible(id: Int, visible: Boolean) {
+        render.post {
+            val current = engine
+            if (current == null) {
+                pendingSceneModels[id]?.visible = visible
+            } else {
+                current.setSceneModelVisible(id.toUInt(), visible)
+            }
+        }
+        requestFrame()
+    }
+
+    /** Removes a numeric-ID scene model. */
+    fun removeSceneModel(id: Int) {
+        render.post {
+            pendingSceneModels.remove(id)
+            engine?.removeSceneModel(id.toUInt())
+        }
+        requestFrame()
+    }
+
+    // Endure World (T1-T7)
+
+    /**
+     * Updates the Endure environment uniform and syncs the map's sun direction,
+     * ground fog / replay haze, and horizon sky/stars settings.
+     */
+    fun setEndureEnvironment(env: FfiEndureEnvironment) {
+        val copy = env.copy()
+        render.post {
+            endureEnvironment = copy
+            engine?.setEndureEnvironment(copy)
+        }
+        requestFrame()
+    }
+
+    /** Uploads the procedural building palette texture and facade atlas v2 texture (RGBA8). */
+    fun setProceduralBuildingTextures(
+        paletteRgba: ByteArray,
+        palWidth: Int,
+        palHeight: Int,
+        facadeRgba: ByteArray,
+        facWidth: Int,
+        facHeight: Int,
+    ) {
+        val config = BuildingTexturesConfig(
+            paletteRgba = paletteRgba.copyOf(),
+            palWidth = palWidth.coerceAtLeast(0).toUInt(),
+            palHeight = palHeight.coerceAtLeast(0).toUInt(),
+            facadeRgba = facadeRgba.copyOf(),
+            facWidth = facWidth.coerceAtLeast(0).toUInt(),
+            facHeight = facHeight.coerceAtLeast(0).toUInt(),
+        )
+        render.post {
+            buildingTextures = config
+            engine?.setProceduralBuildingTextures(
+                config.paletteRgba,
+                config.palWidth,
+                config.palHeight,
+                config.facadeRgba,
+                config.facWidth,
+                config.facHeight,
+            )
+        }
+        requestFrame()
+    }
+
+    /**
+     * Uploads or replaces a procedural building tile and enforces [byteBudgetBytes] via LRU eviction.
+     */
+    fun upsertProceduralBuildingTile(
+        key: String,
+        tileLat: Double,
+        tileLng: Double,
+        vertices: FloatArray,
+        opaqueIndices: IntArray,
+        contactIndices: IntArray = IntArray(0),
+        byteBudgetBytes: Long = DEFAULT_PROCEDURAL_BUILDING_BUDGET_BYTES,
+    ) {
+        val vertsCopy = vertices.copyOf()
+        val opaqueCopy = opaqueIndices.copyOf()
+        val contactCopy = contactIndices.copyOf()
+        val budget = byteBudgetBytes.coerceAtLeast(0L).toULong()
+        render.post {
+            val current = engine
+            if (current == null) {
+                pendingBuildingTiles[key] = PendingBuildingTile(
+                    key = key,
+                    tileLat = tileLat,
+                    tileLng = tileLng,
+                    vertices = vertsCopy,
+                    opaqueIndices = opaqueCopy,
+                    contactIndices = contactCopy,
+                    byteBudgetBytes = budget,
+                )
+            } else {
+                pendingBuildingTiles.remove(key)
+                current.upsertProceduralBuildingTile(
+                    key,
+                    tileLat,
+                    tileLng,
+                    vertsCopy.asList(),
+                    opaqueCopy.map(Int::toUInt),
+                    contactCopy.map(Int::toUInt),
+                    budget,
+                )
+            }
+        }
+        requestFrame()
+    }
+
+    /** Removes a procedural building tile by key. */
+    fun removeProceduralBuildingTile(key: String) {
+        render.post {
+            pendingBuildingTiles.remove(key)
+            engine?.removeProceduralBuildingTile(key)
+        }
+        requestFrame()
+    }
+
+    /** Uploads or replaces a ground water tile. */
+    fun upsertGroundWaterTile(
+        key: String,
+        tileLat: Double,
+        tileLng: Double,
+        vertices: FloatArray,
+        indices: IntArray,
+    ) {
+        val vertsCopy = vertices.copyOf()
+        val indicesCopy = indices.copyOf()
+        render.post {
+            val current = engine
+            if (current == null) {
+                pendingWaterTiles[key] = PendingWaterTile(
+                    key = key,
+                    tileLat = tileLat,
+                    tileLng = tileLng,
+                    vertices = vertsCopy,
+                    indices = indicesCopy,
+                )
+            } else {
+                pendingWaterTiles.remove(key)
+                current.upsertGroundWaterTile(
+                    key,
+                    tileLat,
+                    tileLng,
+                    vertsCopy.asList(),
+                    indicesCopy.map(Int::toUInt),
+                )
+            }
+        }
+        requestFrame()
+    }
+
+    /** Removes a ground water tile by key. */
+    fun removeGroundWaterTile(key: String) {
+        render.post {
+            pendingWaterTiles.remove(key)
+            engine?.removeGroundWaterTile(key)
+        }
+        requestFrame()
+    }
+
+    /** Registers an instanced mesh asset for T1 kits & T3 props. */
+    fun registerInstancedMesh(
+        assetId: String,
+        vertices: FloatArray,
+        indices: IntArray,
+        textureRgba: ByteArray? = null,
+        texWidth: Int = 0,
+        texHeight: Int = 0,
+    ) {
+        val vertsCopy = vertices.copyOf()
+        val indicesCopy = indices.copyOf()
+        val texCopy = textureRgba?.copyOf()
+        val w = texWidth.coerceAtLeast(0).toUInt()
+        val h = texHeight.coerceAtLeast(0).toUInt()
+        render.post {
+            val current = engine
+            if (current == null) {
+                pendingInstancedMeshes[assetId] = PendingInstancedMesh(
+                    assetId = assetId,
+                    vertices = vertsCopy,
+                    indices = indicesCopy,
+                    textureRgba = texCopy,
+                    texWidth = w,
+                    texHeight = h,
+                )
+            } else {
+                pendingInstancedMeshes.remove(assetId)
+                current.registerInstancedMesh(
+                    assetId,
+                    vertsCopy.asList(),
+                    indicesCopy.map(Int::toUInt),
+                    texCopy,
+                    w,
+                    h,
+                )
+            }
+        }
+        requestFrame()
+    }
+
+    /** Sets or replaces an instanced placement batch for [assetId]. */
+    fun setInstancedBatch(
+        batchKey: String,
+        assetId: String,
+        instances: List<FfiEndureInstance>,
+    ) {
+        val copy = instances.toList()
+        render.post {
+            val current = engine
+            if (current == null) {
+                pendingInstancedBatches[batchKey] = PendingInstancedBatch(batchKey, assetId, copy)
+            } else {
+                pendingInstancedBatches.remove(batchKey)
+                current.setInstancedBatch(batchKey, assetId, copy)
+            }
+        }
+        requestFrame()
+    }
+
+    /** Removes an instanced placement batch by key. */
+    fun removeInstancedBatch(batchKey: String) {
+        render.post {
+            pendingInstancedBatches.remove(batchKey)
+            engine?.removeInstancedBatch(batchKey)
+        }
+        requestFrame()
+    }
+
+    /** Updates volumetric precipitation, clouds, and lightning bolt state. */
+    fun setWeatherState(weather: FfiEndureWeather) {
+        val copy = weather.copy()
+        render.post {
+            weatherState = copy
+            engine?.setWeatherState(copy)
+        }
+        requestFrame()
+    }
+
+    /** Sets terrain-draped 3D route ribbons. */
+    fun setDrapedRoutes(routes: List<FfiEndureDrapedRoute>) {
+        val copy = routes.toList()
+        render.post {
+            drapedRoutes = copy
+            engine?.setDrapedRoutes(copy)
+        }
+        requestFrame()
+    }
+
+    /** Sets 3D extruded hazard/AQI/smoke overlay volumes. */
+    fun setOverlayVolumes(volumes: List<FfiEndureOverlayVolume>) {
+        val copy = volumes.toList()
+        render.post {
+            overlayVolumes = copy
+            engine?.setOverlayVolumes(copy)
+        }
+        requestFrame()
+    }
+
+    /**
+     * Unprojects `(screenX, screenY)` in device pixels and tests instanced props ->
+     * procedural buildings -> ground water -> terrain heightfield raymarch.
+     */
+    fun pick(screenX: Float, screenY: Float): FfiEndurePickResult? =
+        queryEngine(null) { it.pick(screenX, screenY) }
+
+    /** Sets the highlighted procedural building seed (`0f` clears highlight). */
+    fun setHighlightedBuildingSeed(seed: Float) {
+        render.post {
+            highlightedBuildingSeed = seed
+            engine?.setHighlightedBuildingSeed(seed)
+        }
+        requestFrame()
+    }
+
+    /** Total GPU memory currently used by the Endure world subsystem (bytes). */
+    fun endureGpuBytes(): Long = queryEngine(0L) { it.endureGpuBytes().toLong() }
+
+    /** Returns true when dynamic weather, water, wind sway, active routes, or label fades require continuous redraws. */
+    fun needsContinuousRedraw(): Boolean = queryEngine(false) { it.needsContinuousRedraw() }
 
     /** Runs a call on the render thread against the engine, when there is one, and asks for a frame. */
     private fun command(call: (ImmersiveMapEngine) -> Unit) {
@@ -668,7 +1351,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         override fun onDoubleTapEvent(event: MotionEvent): Boolean {
             if (event.actionMasked == MotionEvent.ACTION_UP && !scrolledSinceDown) {
                 val (x, y) = event.x / density.toDouble() to event.y / density.toDouble()
-                val now = System.nanoTime() / NANOS_PER_SECOND
+                val now = engineNowSeconds()
                 command { it.doubleTapZoom(x, y, now) }
             }
             return true
@@ -741,7 +1424,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         if (released && scrolledSinceDown && !secondFingerSinceDown && tracker != null) {
             tracker.computeCurrentVelocity(MILLIS_PER_SECOND)
             val (velocityX, velocityY) = tracker.xVelocity / density.toDouble() to tracker.yVelocity / density.toDouble()
-            val now = System.nanoTime() / NANOS_PER_SECOND
+            val now = engineNowSeconds()
             command { it.endPanWithVelocity(velocityX, velocityY, now) }
         } else {
             command { it.endPan() }
@@ -867,6 +1550,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
         /** How long after a frame the next one comes while tiles are on their way. */
         const val LOADING_FRAME_DELAY_MILLIS = 50L
+
+        /** Default procedural building tile GPU budget (128 MiB). */
+        const val DEFAULT_PROCEDURAL_BUILDING_BUDGET_BYTES = 128L * 1024L * 1024L
 
         /** The reason the map is not drawn, in its place: grey words on near black. */
         const val ERROR_BACKGROUND_COLOR = 0xFF101010.toInt()
