@@ -907,6 +907,7 @@ struct EndureGpuStatsWire {
     kit_tile_instance_bytes: u64,
     kit_tile_count: u32,
     kit_instance_count: u32,
+    kit_drawn_instances_last_frame: u32,
     props_and_other_bytes: u64,
     total_bytes: u64,
 }
@@ -921,6 +922,7 @@ fn serialize_endure_gpu_stats(stats: &EndureGpuStats) -> String {
         kit_tile_instance_bytes: stats.kit_tile_instance_bytes,
         kit_tile_count: stats.kit_tile_count,
         kit_instance_count: stats.kit_instance_count,
+        kit_drawn_instances_last_frame: stats.kit_drawn_instances_last_frame,
         props_and_other_bytes: stats.props_and_other_bytes,
         total_bytes: stats.total_bytes,
     };
