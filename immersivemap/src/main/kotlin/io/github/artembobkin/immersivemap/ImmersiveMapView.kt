@@ -43,6 +43,8 @@ import io.github.artembobkin.immersivemap.engine.FfiScreenPoint
 import io.github.artembobkin.immersivemap.engine.FfiTileCoord
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
+import io.github.artembobkin.immersivemap.engine.parseImmkitV2DirectoryJson
+import io.github.artembobkin.immersivemap.engine.parseImmkitV2HeaderJson
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -272,6 +274,16 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val paletteId: String,
     )
 
+    private class PendingKitImmKitV2Chunk(
+        val moduleKey: String,
+        val paletteId: String,
+        val vertexCount: UInt,
+        val stdIndexCount: UInt,
+        val nightIndexCount: UInt,
+        val codec: UInt,
+        val chunkBytes: ByteArray,
+    )
+
     private class PendingKitTileInstances(
         val tileKey: String,
         val tileLat: Double,
@@ -343,6 +355,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private var endureEnvironment: FfiEndureEnvironment? = null
     private var buildingTextures: BuildingTexturesConfig? = null
     private val kitPalettes = LinkedHashMap<String, KitPaletteConfig>()
+    private var kitMeshBudgetBytes: ULong? = null
     private var weatherState: FfiEndureWeather? = null
     private var drapedRoutes: List<FfiEndureDrapedRoute>? = null
     private var overlayVolumes: List<FfiEndureOverlayVolume>? = null
@@ -365,6 +378,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private val pendingInstancedBatches = LinkedHashMap<String, PendingInstancedBatch>()
     private val pendingKitImmKitPacks = LinkedHashMap<String, ByteArray>()
     private val pendingKitImmKitModules = LinkedHashMap<String, PendingKitImmKitModule>()
+    private val pendingKitImmKitV2Chunks = LinkedHashMap<String, PendingKitImmKitV2Chunk>()
     private val pendingKitModules = LinkedHashMap<String, PendingKitModule>()
     private val pendingKitTileInstances = LinkedHashMap<String, PendingKitTileInstances>()
 
@@ -578,6 +592,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         for (palette in kitPalettes.values) {
             made.setKitPaletteRgba(palette.paletteId, palette.rgba, palette.width, palette.height)
         }
+        kitMeshBudgetBytes?.let { made.setKitMeshBudgetBytes(it) }
         weatherState?.let { made.setWeatherState(it) }
         drapedRoutes?.let { made.setDrapedRoutes(it) }
         overlayVolumes?.let { made.setOverlayVolumes(it) }
@@ -772,6 +787,21 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                     module.moduleId,
                     module.moduleKey,
                     module.paletteId,
+                )
+            }
+        }
+        if (pendingKitImmKitV2Chunks.isNotEmpty()) {
+            val chunks = pendingKitImmKitV2Chunks.values.toList()
+            pendingKitImmKitV2Chunks.clear()
+            for (chunk in chunks) {
+                made.registerKitModuleImmkitV2Chunk(
+                    chunk.moduleKey,
+                    chunk.paletteId,
+                    chunk.vertexCount,
+                    chunk.stdIndexCount,
+                    chunk.nightIndexCount,
+                    chunk.codec,
+                    chunk.chunkBytes,
                 )
             }
         }
@@ -1518,6 +1548,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             val current = engine
             if (current == null) {
                 pendingKitImmKitModules.remove(moduleKey)
+                pendingKitImmKitV2Chunks.remove(moduleKey)
                 pendingKitModules[moduleKey] = PendingKitModule(
                     moduleKey = moduleKey,
                     paletteId = paletteId,
@@ -1527,6 +1558,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 )
             } else {
                 pendingKitImmKitModules.remove(moduleKey)
+                pendingKitImmKitV2Chunks.remove(moduleKey)
                 pendingKitModules.remove(moduleKey)
                 current.registerKitModule(
                     moduleKey,
@@ -1544,14 +1576,22 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     fun hasKitModule(moduleKey: String): Boolean {
         if (Looper.myLooper() == renderThread.looper) {
             return engine?.hasKitModule(moduleKey)
-                ?: (pendingKitModules.containsKey(moduleKey) || pendingKitImmKitModules.containsKey(moduleKey))
+                ?: (
+                    pendingKitModules.containsKey(moduleKey) ||
+                        pendingKitImmKitModules.containsKey(moduleKey) ||
+                        pendingKitImmKitV2Chunks.containsKey(moduleKey)
+                    )
         }
         var result = false
         val done = CountDownLatch(1)
         val posted = render.post {
             try {
                 result = engine?.hasKitModule(moduleKey)
-                    ?: (pendingKitModules.containsKey(moduleKey) || pendingKitImmKitModules.containsKey(moduleKey))
+                    ?: (
+                        pendingKitModules.containsKey(moduleKey) ||
+                            pendingKitImmKitModules.containsKey(moduleKey) ||
+                            pendingKitImmKitV2Chunks.containsKey(moduleKey)
+                        )
             } finally {
                 done.countDown()
             }
@@ -1646,6 +1686,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             val ok = if (current == null) {
                 if (pendingKitImmKitPacks.containsKey(packName)) {
                     pendingKitModules.remove(moduleKey)
+                    pendingKitImmKitV2Chunks.remove(moduleKey)
                     pendingKitImmKitModules[moduleKey] = PendingKitImmKitModule(
                         packName = packName,
                         moduleId = moduleId,
@@ -1659,6 +1700,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             } else {
                 pendingKitModules.remove(moduleKey)
                 pendingKitImmKitModules.remove(moduleKey)
+                pendingKitImmKitV2Chunks.remove(moduleKey)
                 current.registerKitModuleFromImmkit(packName, moduleId, moduleKey, paletteId)
             }
             if (ok) requestFrame()
@@ -1672,6 +1714,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 result = if (current == null) {
                     if (pendingKitImmKitPacks.containsKey(packName)) {
                         pendingKitModules.remove(moduleKey)
+                        pendingKitImmKitV2Chunks.remove(moduleKey)
                         pendingKitImmKitModules[moduleKey] = PendingKitImmKitModule(
                             packName = packName,
                             moduleId = moduleId,
@@ -1685,6 +1728,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 } else {
                     pendingKitModules.remove(moduleKey)
                     pendingKitImmKitModules.remove(moduleKey)
+                    pendingKitImmKitV2Chunks.remove(moduleKey)
                     current.registerKitModuleFromImmkit(packName, moduleId, moduleKey, paletteId)
                 }
             } finally {
@@ -1708,6 +1752,125 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             pendingKitImmKitModules.entries.removeAll { it.value.packName == packName }
             engine?.unloadKitPackImmkit(packName)
         }
+    }
+
+    /**
+     * Parses the 32-byte IMKT v2 header and returns lightweight camelCase JSON metadata without
+     * retaining bytes, or `""` on error. Safe to call from any thread before engine init.
+     */
+    fun parseImmKitV2HeaderJson(bytes: ByteArray): String = parseImmkitV2HeaderJson(bytes)
+
+    /**
+     * Parses the IMKT v2 directory block from a prefix slice and returns lightweight camelCase JSON
+     * metadata without retaining bytes, or `""` on error. Safe to call from any thread before engine init.
+     */
+    fun parseImmKitV2DirectoryJson(bytes: ByteArray): String = parseImmkitV2DirectoryJson(bytes)
+
+    /**
+     * Decodes a single IMKT v2 module chunk (raw or RFC 1951 deflate-raw), uploads its GPU
+     * buffers, and immediately drops any temporary CPU buffer so zero whole-pack CPU memory is retained.
+     */
+    fun registerKitModuleImmKitV2Chunk(
+        moduleKey: String,
+        paletteId: String,
+        vertexCount: Int,
+        stdIndexCount: Int,
+        nightIndexCount: Int,
+        codec: Int,
+        chunkBytes: ByteArray,
+    ): Boolean {
+        if (vertexCount <= 0 || chunkBytes.isEmpty()) return false
+        val chunkCopy = chunkBytes.copyOf()
+        val vCount = vertexCount.toUInt()
+        val stdCount = stdIndexCount.coerceAtLeast(0).toUInt()
+        val nightCount = nightIndexCount.coerceAtLeast(0).toUInt()
+        val codecU = codec.coerceAtLeast(0).toUInt()
+        if (Looper.myLooper() == renderThread.looper) {
+            val current = engine
+            val ok = if (current == null) {
+                pendingKitModules.remove(moduleKey)
+                pendingKitImmKitModules.remove(moduleKey)
+                pendingKitImmKitV2Chunks[moduleKey] = PendingKitImmKitV2Chunk(
+                    moduleKey = moduleKey,
+                    paletteId = paletteId,
+                    vertexCount = vCount,
+                    stdIndexCount = stdCount,
+                    nightIndexCount = nightCount,
+                    codec = codecU,
+                    chunkBytes = chunkCopy,
+                )
+                true
+            } else {
+                pendingKitModules.remove(moduleKey)
+                pendingKitImmKitModules.remove(moduleKey)
+                pendingKitImmKitV2Chunks.remove(moduleKey)
+                current.registerKitModuleImmkitV2Chunk(
+                    moduleKey,
+                    paletteId,
+                    vCount,
+                    stdCount,
+                    nightCount,
+                    codecU,
+                    chunkCopy,
+                )
+            }
+            if (ok) requestFrame()
+            return ok
+        }
+        var result = false
+        val done = CountDownLatch(1)
+        val posted = render.post {
+            try {
+                val current = engine
+                result = if (current == null) {
+                    pendingKitModules.remove(moduleKey)
+                    pendingKitImmKitModules.remove(moduleKey)
+                    pendingKitImmKitV2Chunks[moduleKey] = PendingKitImmKitV2Chunk(
+                        moduleKey = moduleKey,
+                        paletteId = paletteId,
+                        vertexCount = vCount,
+                        stdIndexCount = stdCount,
+                        nightIndexCount = nightCount,
+                        codec = codecU,
+                        chunkBytes = chunkCopy,
+                    )
+                    true
+                } else {
+                    pendingKitModules.remove(moduleKey)
+                    pendingKitImmKitModules.remove(moduleKey)
+                    pendingKitImmKitV2Chunks.remove(moduleKey)
+                    current.registerKitModuleImmkitV2Chunk(
+                        moduleKey,
+                        paletteId,
+                        vCount,
+                        stdCount,
+                        nightCount,
+                        codecU,
+                        chunkCopy,
+                    )
+                }
+            } finally {
+                done.countDown()
+            }
+        }
+        if (!posted) return false
+        try {
+            done.await()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        if (result) requestFrame()
+        return result
+    }
+
+    /** Configures the LRU GPU memory cap for cached pack-building kit module meshes. */
+    fun setKitMeshBudgetBytes(budgetBytes: Long) {
+        val clamped = budgetBytes.coerceAtLeast(0L).toULong()
+        render.post {
+            kitMeshBudgetBytes = clamped
+            engine?.setKitMeshBudgetBytes(clamped)
+        }
+        requestFrame()
     }
 
     /**

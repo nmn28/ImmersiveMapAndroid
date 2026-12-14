@@ -13,6 +13,7 @@
 //! with one and holds no value of its own. What the app's code sets beside
 //! it, the labels on or off and their language, is laid over the file's.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(target_os = "android")]
@@ -33,8 +34,8 @@ use map_render::{
     EndureGpuStats, EndureInstanceInput, EndureLightningBolt, EndureMvtRouteHit,
     EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePin2D,
     EndurePolygon2D, EndurePolyline2D, EndurePrecipSpecies, EndureStylePreset, EndureVector2DHit,
-    EndureVector2DKind, EndureWeatherConfig, KitTileRange, LabelLanguage, LabelSettings, MapEngine,
-    MapSettings,
+    EndureVector2DKind, EndureWeatherConfig, ImmKitV2Directory, ImmKitV2Header, KitTileRange,
+    LabelLanguage, LabelSettings, MapEngine, MapSettings,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "android")]
@@ -908,6 +909,9 @@ struct EndureGpuStatsWire {
     kit_tile_count: u32,
     kit_instance_count: u32,
     kit_drawn_instances_last_frame: u32,
+    kit_module_evictions_total: u64,
+    kit_cpu_pack_bytes: u64,
+    kit_module_refcounted_count: u32,
     props_and_other_bytes: u64,
     total_bytes: u64,
 }
@@ -923,10 +927,113 @@ fn serialize_endure_gpu_stats(stats: &EndureGpuStats) -> String {
         kit_tile_count: stats.kit_tile_count,
         kit_instance_count: stats.kit_instance_count,
         kit_drawn_instances_last_frame: stats.kit_drawn_instances_last_frame,
+        kit_module_evictions_total: stats.kit_module_evictions_total,
+        kit_cpu_pack_bytes: stats.kit_cpu_pack_bytes,
+        kit_module_refcounted_count: stats.kit_module_refcounted_count,
         props_and_other_bytes: stats.props_and_other_bytes,
         total_bytes: stats.total_bytes,
     };
     serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_owned())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImmKitV2HeaderWire {
+    version: u32,
+    module_count: u32,
+    dir_codec: u32,
+    dir_offset: u32,
+    dir_compressed_bytes: u32,
+    dir_uncompressed_bytes: u32,
+    dir_end_offset: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImmKitV2DirEntryWire {
+    offset: u64,
+    compressed_bytes: u32,
+    uncompressed_bytes: u32,
+    vertex_count: u32,
+    std_index_count: u32,
+    night_index_count: u32,
+    codec: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImmKitV2DirectoryWire<'a> {
+    version: u32,
+    module_count: u32,
+    dir_end_offset: u64,
+    entries: BTreeMap<&'a str, ImmKitV2DirEntryWire>,
+}
+
+fn serialize_immkit_v2_header_json(bytes: &[u8]) -> Result<String, String> {
+    let hdr = ImmKitV2Header::read(bytes)?;
+    let wire = ImmKitV2HeaderWire {
+        version: ImmKitV2Header::FORMAT_VERSION,
+        module_count: hdr.module_count,
+        dir_codec: hdr.dir_codec,
+        dir_offset: hdr.dir_offset,
+        dir_compressed_bytes: hdr.dir_compressed_bytes,
+        dir_uncompressed_bytes: hdr.dir_uncompressed_bytes,
+        dir_end_offset: hdr.dir_end_offset(),
+    };
+    serde_json::to_string(&wire).map_err(|e| format!("failed to serialize immkit v2 header: {e}"))
+}
+
+fn serialize_immkit_v2_directory_json(bytes: &[u8]) -> Result<String, String> {
+    let dir = ImmKitV2Directory::read(bytes)?;
+    let mut entries = BTreeMap::new();
+    for m in &dir.modules {
+        entries.insert(
+            m.id.as_str(),
+            ImmKitV2DirEntryWire {
+                offset: m.payload_offset,
+                compressed_bytes: m.compressed_bytes,
+                uncompressed_bytes: m.uncompressed_bytes,
+                vertex_count: m.vertex_count,
+                std_index_count: m.std_index_count,
+                night_index_count: m.night_index_count,
+                codec: m.module_codec,
+            },
+        );
+    }
+    let wire = ImmKitV2DirectoryWire {
+        version: ImmKitV2Header::FORMAT_VERSION,
+        module_count: dir.header.module_count,
+        dir_end_offset: dir.header.dir_end_offset(),
+        entries,
+    };
+    serde_json::to_string(&wire)
+        .map_err(|e| format!("failed to serialize immkit v2 directory: {e}"))
+}
+
+/// Parses the 32-byte IMKT v2 header and returns lightweight camelCase JSON metadata without
+/// retaining bytes, or `""` on error (logging a warning).
+#[uniffi::export]
+pub fn parse_immkit_v2_header_json(bytes: Vec<u8>) -> String {
+    match serialize_immkit_v2_header_json(&bytes) {
+        Ok(json) => json,
+        Err(why) => {
+            log::warn!("failed to parse IMKT v2 header: {why}");
+            String::new()
+        }
+    }
+}
+
+/// Parses the IMKT v2 directory block from a prefix slice and returns lightweight camelCase JSON
+/// metadata without retaining bytes, or `""` on error (logging a warning).
+#[uniffi::export]
+pub fn parse_immkit_v2_directory_json(bytes: Vec<u8>) -> String {
+    match serialize_immkit_v2_directory_json(&bytes) {
+        Ok(json) => json,
+        Err(why) => {
+            log::warn!("failed to parse IMKT v2 directory: {why}");
+            String::new()
+        }
+    }
 }
 
 /// What the app's code sets over the style file's labels: `None` leaves
@@ -1611,6 +1718,51 @@ impl ImmersiveMapEngine {
     /// Releases the retained `.immkit` pack bytes for `pack_name` from CPU memory.
     pub fn unload_kit_pack_immkit(&self, pack_name: String) {
         self.engine().unload_kit_pack_immkit(&pack_name);
+    }
+
+    /// Parses the 32-byte IMKT v2 header and returns lightweight camelCase JSON metadata, or `""` on error.
+    pub fn parse_immkit_v2_header_json(&self, bytes: Vec<u8>) -> String {
+        parse_immkit_v2_header_json(bytes)
+    }
+
+    /// Parses the IMKT v2 directory block from a prefix slice and returns lightweight camelCase JSON metadata, or `""` on error.
+    pub fn parse_immkit_v2_directory_json(&self, bytes: Vec<u8>) -> String {
+        parse_immkit_v2_directory_json(bytes)
+    }
+
+    /// Decodes a single IMKT v2 module chunk (raw or RFC 1951 deflate-raw), uploads its GPU
+    /// buffers, and immediately drops any temporary CPU buffer so zero whole-pack CPU memory is retained.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_kit_module_immkit_v2_chunk(
+        &self,
+        module_key: String,
+        palette_id: String,
+        vertex_count: u32,
+        std_index_count: u32,
+        night_index_count: u32,
+        codec: u32,
+        chunk_bytes: Vec<u8>,
+    ) -> bool {
+        match self.engine().register_kit_module_immkit_v2_chunk(
+            module_key.clone(),
+            palette_id,
+            vertex_count,
+            std_index_count,
+            night_index_count,
+            codec,
+            &chunk_bytes,
+        ) {
+            Ok(registered) => registered,
+            Err(why) => {
+                log::warn!("failed to register IMKT v2 chunk '{module_key}': {why}");
+                false
+            }
+        }
+    }
+
+    /// Configures the LRU GPU memory cap for cached pack-building kit module meshes.
+    pub fn set_kit_mesh_budget_bytes(&self, budget_bytes: u64) {
+        self.engine().set_kit_mesh_budget_bytes(budget_bytes);
     }
 
     /// Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
@@ -2594,5 +2746,102 @@ mod tests {
             "pack-alpine/unused_barn".to_owned(),
             "default".to_owned(),
         ));
+    }
+
+    #[test]
+    fn ffi_wrapper_exercises_immkit_v2_directory_chunk_and_budget_apis() {
+        use map_render::{
+            ENDURE_KIT_TILE_VERTEX_FLOATS, ImmKitModuleInput, write_immkit_v2,
+        };
+
+        let wrapper = make_offscreen_wrapper();
+        assert!(wrapper.set_camera_position(46.0207, 7.7491, 16.5, 0.0, 0.0));
+        wrapper.engine().set_frame_time(Some(1.0));
+
+        // Invalid bytes return "" cleanly.
+        assert!(parse_immkit_v2_header_json(b"BAD".to_vec()).is_empty());
+        assert!(parse_immkit_v2_directory_json(b"BAD".to_vec()).is_empty());
+
+        let palette_rgba = vec![
+            215u8, 110, 80, 255, 215, 110, 80, 255,
+            215, 110, 80, 255, 50, 65, 90, 255,
+        ];
+        wrapper.set_kit_palette_rgba("default".to_owned(), palette_rgba, 2, 2);
+
+        let kv = |x: f32, y: f32, z: f32, u: f32, v: f32| -> [f32; ENDURE_KIT_TILE_VERTEX_FLOATS] {
+            [x, y, z, 0.0, 0.0, 1.0, u, v]
+        };
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&kv(-5.0, -5.0, 10.0, 0.25, 0.25));
+        verts.extend_from_slice(&kv(5.0, -5.0, 10.0, 0.25, 0.25));
+        verts.extend_from_slice(&kv(5.0, 5.0, 10.0, 0.25, 0.25));
+        verts.extend_from_slice(&kv(-5.0, 5.0, 10.0, 0.25, 0.25));
+
+        let v2_bytes = write_immkit_v2(&[
+            ImmKitModuleInput::from_geometry("chalet", &verts, &[0, 1, 2, 0, 2, 3], &[0, 1, 2]),
+            ImmKitModuleInput::from_geometry("barn", &verts, &[0, 1, 2], &[]),
+        ]);
+
+        // Parse 32-byte header only
+        let header_json = wrapper.parse_immkit_v2_header_json(v2_bytes[..32].to_vec());
+        let header_val: serde_json::Value = serde_json::from_str(&header_json).expect("header json");
+        assert_eq!(header_val["version"], 2);
+        assert_eq!(header_val["moduleCount"], 2);
+        let dir_end = header_val["dirEndOffset"].as_u64().expect("dirEndOffset") as usize;
+        assert!(dir_end > 32 && dir_end <= v2_bytes.len());
+
+        // Parse directory prefix only (no module payload bytes!)
+        let dir_json = wrapper.parse_immkit_v2_directory_json(v2_bytes[..dir_end].to_vec());
+        let dir_val: serde_json::Value = serde_json::from_str(&dir_json).expect("dir json");
+        assert_eq!(dir_val["version"], 2);
+        assert_eq!(dir_val["moduleCount"], 2);
+        let chalet = &dir_val["entries"]["chalet"];
+        let offset = chalet["offset"].as_u64().expect("offset") as usize;
+        let compressed_bytes = chalet["compressedBytes"].as_u64().expect("compressedBytes") as usize;
+        let vertex_count = chalet["vertexCount"].as_u64().expect("vertexCount") as u32;
+        let std_index_count = chalet["stdIndexCount"].as_u64().expect("stdIndexCount") as u32;
+        let night_index_count = chalet["nightIndexCount"].as_u64().expect("nightIndexCount") as u32;
+        let codec = chalet["codec"].as_u64().expect("codec") as u32;
+
+        // Register single range-sliced chunk -> zero retained CPU pack bytes
+        let chunk = v2_bytes[offset..offset + compressed_bytes].to_vec();
+        assert!(wrapper.register_kit_module_immkit_v2_chunk(
+            "pack-v2/chalet".to_owned(),
+            "default".to_owned(),
+            vertex_count,
+            std_index_count,
+            night_index_count,
+            codec,
+            chunk,
+        ));
+        assert!(wrapper.has_kit_module("pack-v2/chalet".to_owned()));
+        assert!(!wrapper.has_kit_module("pack-v2/barn".to_owned()));
+
+        // Corrupted chunk fails cleanly without crashing
+        assert!(!wrapper.register_kit_module_immkit_v2_chunk(
+            "pack-v2/corrupt".to_owned(),
+            "default".to_owned(),
+            vertex_count,
+            std_index_count,
+            night_index_count,
+            codec,
+            vec![0xFF, 0x00, 0xAA],
+        ));
+
+        // Verify EndureGpuStatsWire exposes new IMKT v2 / LRU fields
+        let stats_json = wrapper.get_endure_gpu_stats_json();
+        let stats: serde_json::Value = serde_json::from_str(&stats_json).expect("stats json");
+        assert_eq!(stats["kitCpuPackBytes"], 0);
+        assert_eq!(stats["kitModuleCount"], 1);
+        assert_eq!(stats["kitModuleRefcountedCount"], 0);
+        assert_eq!(stats["kitModuleEvictionsTotal"], 0);
+
+        // Enforce tight kit mesh budget (1 byte) to trigger LRU eviction of unreferenced module
+        wrapper.set_kit_mesh_budget_bytes(1);
+        let after_evict: serde_json::Value =
+            serde_json::from_str(&wrapper.get_endure_gpu_stats_json()).expect("stats json");
+        assert_eq!(after_evict["kitModuleCount"], 0);
+        assert!(after_evict["kitModuleEvictionsTotal"].as_u64().unwrap_or(0) >= 1);
+        assert!(!wrapper.has_kit_module("pack-v2/chalet".to_owned()));
     }
 }

@@ -45,6 +45,8 @@ import io.github.artembobkin.immersivemap.engine.FfiEndureWeather
 import io.github.artembobkin.immersivemap.engine.FfiGeoPoint2
 import io.github.artembobkin.immersivemap.engine.FfiScreenPoint
 import io.github.artembobkin.immersivemap.engine.FfiTileCoord
+import io.github.artembobkin.immersivemap.engine.parseImmkitV2DirectoryJson
+import io.github.artembobkin.immersivemap.engine.parseImmkitV2HeaderJson
 
 /**
  * What an app holds to command a map it shows with [ImmersiveMap]. A command
@@ -143,6 +145,16 @@ class ImmersiveMapState internal constructor() {
         val paletteId: String,
     )
 
+    private class PendingKitImmKitV2Chunk(
+        val moduleKey: String,
+        val paletteId: String,
+        val vertexCount: Int,
+        val stdIndexCount: Int,
+        val nightIndexCount: Int,
+        val codec: Int,
+        val chunkBytes: ByteArray,
+    )
+
     private class PendingKitTileInstances(
         val tileKey: String,
         val tileLat: Double,
@@ -236,8 +248,10 @@ class ImmersiveMapState internal constructor() {
     private val pendingInstancedMeshes = LinkedHashMap<String, PendingInstancedMesh>()
     private val pendingInstancedBatches = LinkedHashMap<String, PendingInstancedBatch>()
     private val pendingKitPalettes = LinkedHashMap<String, PendingKitPalette>()
+    private var pendingKitMeshBudgetBytes: Long? = null
     private val pendingKitImmKitPacks = LinkedHashMap<String, ByteArray>()
     private val pendingKitImmKitModules = LinkedHashMap<String, PendingKitImmKitModule>()
+    private val pendingKitImmKitV2Chunks = LinkedHashMap<String, PendingKitImmKitV2Chunk>()
     private val pendingKitModules = LinkedHashMap<String, PendingKitModule>()
     private val pendingKitTileInstances = LinkedHashMap<String, PendingKitTileInstances>()
 
@@ -851,6 +865,7 @@ class ImmersiveMapState internal constructor() {
         val current = view
         if (current == null) {
             pendingKitImmKitModules.remove(moduleKey)
+            pendingKitImmKitV2Chunks.remove(moduleKey)
             pendingKitModules[moduleKey] = PendingKitModule(
                 moduleKey = moduleKey,
                 paletteId = paletteId,
@@ -866,7 +881,11 @@ class ImmersiveMapState internal constructor() {
     /** Returns `true` if [moduleKey] is currently cached on the GPU (or queued for upload). */
     fun hasKitModule(moduleKey: String): Boolean =
         view?.hasKitModule(moduleKey)
-            ?: (pendingKitModules.containsKey(moduleKey) || pendingKitImmKitModules.containsKey(moduleKey))
+            ?: (
+                pendingKitModules.containsKey(moduleKey) ||
+                    pendingKitImmKitModules.containsKey(moduleKey) ||
+                    pendingKitImmKitV2Chunks.containsKey(moduleKey)
+                )
 
     /**
      * Validates and retains a raw `.immkit` binary pack in CPU memory without uploading unused
@@ -902,6 +921,7 @@ class ImmersiveMapState internal constructor() {
         return if (current == null) {
             if (pendingKitImmKitPacks.containsKey(packName)) {
                 pendingKitModules.remove(moduleKey)
+                pendingKitImmKitV2Chunks.remove(moduleKey)
                 pendingKitImmKitModules[moduleKey] = PendingKitImmKitModule(
                     packName = packName,
                     moduleId = moduleId,
@@ -925,6 +945,69 @@ class ImmersiveMapState internal constructor() {
             pendingKitImmKitModules.entries.removeAll { it.value.packName == packName }
         } else {
             current.unloadKitPackImmKit(packName)
+        }
+    }
+
+    /**
+     * Parses the 32-byte IMKT v2 header and returns lightweight camelCase JSON metadata without
+     * retaining bytes, or `""` on error. Safe to call from any thread before view attachment.
+     */
+    fun parseImmKitV2HeaderJson(bytes: ByteArray): String = parseImmkitV2HeaderJson(bytes)
+
+    /**
+     * Parses the IMKT v2 directory block from a prefix slice and returns lightweight camelCase JSON
+     * metadata without retaining bytes, or `""` on error. Safe to call from any thread before view attachment.
+     */
+    fun parseImmKitV2DirectoryJson(bytes: ByteArray): String = parseImmkitV2DirectoryJson(bytes)
+
+    /**
+     * Decodes a single IMKT v2 module chunk (raw or RFC 1951 deflate-raw), uploads its GPU
+     * buffers, and immediately drops any temporary CPU buffer so zero whole-pack CPU memory is retained.
+     */
+    fun registerKitModuleImmKitV2Chunk(
+        moduleKey: String,
+        paletteId: String,
+        vertexCount: Int,
+        stdIndexCount: Int,
+        nightIndexCount: Int,
+        codec: Int,
+        chunkBytes: ByteArray,
+    ): Boolean {
+        if (vertexCount <= 0 || chunkBytes.isEmpty()) return false
+        val current = view
+        return if (current == null) {
+            pendingKitModules.remove(moduleKey)
+            pendingKitImmKitModules.remove(moduleKey)
+            pendingKitImmKitV2Chunks[moduleKey] = PendingKitImmKitV2Chunk(
+                moduleKey = moduleKey,
+                paletteId = paletteId,
+                vertexCount = vertexCount,
+                stdIndexCount = stdIndexCount,
+                nightIndexCount = nightIndexCount,
+                codec = codec,
+                chunkBytes = chunkBytes.copyOf(),
+            )
+            true
+        } else {
+            current.registerKitModuleImmKitV2Chunk(
+                moduleKey,
+                paletteId,
+                vertexCount,
+                stdIndexCount,
+                nightIndexCount,
+                codec,
+                chunkBytes,
+            )
+        }
+    }
+
+    /** Configures the LRU GPU memory cap for cached pack-building kit module meshes. */
+    fun setKitMeshBudgetBytes(budgetBytes: Long) {
+        val current = view
+        if (current == null) {
+            pendingKitMeshBudgetBytes = budgetBytes
+        } else {
+            current.setKitMeshBudgetBytes(budgetBytes)
         }
     }
 
@@ -1552,6 +1635,8 @@ class ImmersiveMapState internal constructor() {
                 view.setKitPaletteRgba(palette.paletteId, palette.rgba, palette.width, palette.height)
             }
         }
+        pendingKitMeshBudgetBytes?.let { view.setKitMeshBudgetBytes(it) }
+        pendingKitMeshBudgetBytes = null
         if (pendingKitImmKitPacks.isNotEmpty()) {
             val packs = pendingKitImmKitPacks.entries.toList()
             pendingKitImmKitPacks.clear()
@@ -1568,6 +1653,21 @@ class ImmersiveMapState internal constructor() {
                     module.moduleId,
                     module.moduleKey,
                     module.paletteId,
+                )
+            }
+        }
+        if (pendingKitImmKitV2Chunks.isNotEmpty()) {
+            val chunks = pendingKitImmKitV2Chunks.values.toList()
+            pendingKitImmKitV2Chunks.clear()
+            for (chunk in chunks) {
+                view.registerKitModuleImmKitV2Chunk(
+                    chunk.moduleKey,
+                    chunk.paletteId,
+                    chunk.vertexCount,
+                    chunk.stdIndexCount,
+                    chunk.nightIndexCount,
+                    chunk.codec,
+                    chunk.chunkBytes,
                 )
             }
         }
