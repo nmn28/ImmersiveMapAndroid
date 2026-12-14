@@ -1579,6 +1579,40 @@ impl ImmersiveMapEngine {
         self.engine().has_kit_module(&module_key)
     }
 
+    /// Validates and retains a raw `.immkit` binary pack in CPU memory without uploading unused
+    /// module geometry to the GPU. Returns the number of modules in the pack, or `0` on error.
+    pub fn load_kit_pack_immkit(&self, pack_name: String, bytes: Vec<u8>) -> u32 {
+        match self.engine().load_kit_pack_immkit(pack_name.clone(), bytes) {
+            Ok(count) => count,
+            Err(why) => {
+                log::warn!("failed to load .immkit pack '{pack_name}': {why}");
+                0
+            }
+        }
+    }
+
+    /// Returns `true` if the `.immkit` pack `pack_name` is currently loaded in CPU memory.
+    pub fn has_kit_pack_immkit(&self, pack_name: String) -> bool {
+        self.engine().has_kit_pack_immkit(&pack_name)
+    }
+
+    /// Uploads one module from a loaded `.immkit` pack directly into GPU buffers (zero per-vertex loop).
+    pub fn register_kit_module_from_immkit(
+        &self,
+        pack_name: String,
+        module_id: String,
+        module_key: String,
+        palette_id: String,
+    ) -> bool {
+        self.engine()
+            .register_kit_module_from_immkit(&pack_name, &module_id, module_key, palette_id)
+    }
+
+    /// Releases the retained `.immkit` pack bytes for `pack_name` from CPU memory.
+    pub fn unload_kit_pack_immkit(&self, pack_name: String) {
+        self.engine().unload_kit_pack_immkit(&pack_name);
+    }
+
     /// Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
     /// grouped by `module_key` matching `ranges_json` (`[{"moduleKey","firstInstance","instanceCount"}]`).
     pub fn upsert_kit_tile_instances(
@@ -2499,5 +2533,66 @@ mod tests {
         assert!(after_remove.contains("\"kitTileCount\":0"), "stats={after_remove}");
 
         wrapper.clear_kit_tile_instances();
+    }
+
+    #[test]
+    fn ffi_wrapper_exercises_immkit_pack_apis() {
+        use map_render::{ENDURE_KIT_TILE_VERTEX_FLOATS, ImmKitModuleInput, write_immkit};
+
+        let wrapper = make_offscreen_wrapper();
+        assert!(wrapper.set_camera_position(46.0207, 7.7491, 16.5, 0.0, 0.0));
+        wrapper.engine().set_frame_time(Some(1.0));
+
+        // Invalid pack bytes return 0 and do not register the pack.
+        assert_eq!(wrapper.load_kit_pack_immkit("bad-pack".to_owned(), b"NOT_IMKT".to_vec()), 0);
+        assert!(!wrapper.has_kit_pack_immkit("bad-pack".to_owned()));
+
+        let palette_rgba = vec![
+            215u8, 110, 80, 255, 215, 110, 80, 255,
+            215, 110, 80, 255, 50, 65, 90, 255,
+        ];
+        wrapper.set_kit_palette_rgba("default".to_owned(), palette_rgba, 2, 2);
+
+        let kv = |x: f32, y: f32, z: f32, u: f32, v: f32| -> [f32; ENDURE_KIT_TILE_VERTEX_FLOATS] {
+            [x, y, z, 0.0, 0.0, 1.0, u, v]
+        };
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&kv(-5.0, -5.0, 10.0, 0.25, 0.25));
+        verts.extend_from_slice(&kv(5.0, -5.0, 10.0, 0.25, 0.25));
+        verts.extend_from_slice(&kv(5.0, 5.0, 10.0, 0.25, 0.25));
+        verts.extend_from_slice(&kv(-5.0, 5.0, 10.0, 0.25, 0.25));
+
+        let pack_bytes = write_immkit(&[
+            ImmKitModuleInput::from_geometry("chalet", &verts, &[0, 1, 2, 0, 2, 3], &[0, 1, 2]),
+            ImmKitModuleInput::from_geometry("unused_barn", &verts, &[0, 1, 2], &[]),
+        ]);
+
+        assert_eq!(wrapper.load_kit_pack_immkit("pack-alpine".to_owned(), pack_bytes), 2);
+        assert!(wrapper.has_kit_pack_immkit("pack-alpine".to_owned()));
+        assert!(!wrapper.has_kit_module("pack-alpine/chalet".to_owned()));
+
+        assert!(wrapper.register_kit_module_from_immkit(
+            "pack-alpine".to_owned(),
+            "chalet".to_owned(),
+            "pack-alpine/chalet".to_owned(),
+            "default".to_owned(),
+        ));
+        assert!(wrapper.has_kit_module("pack-alpine/chalet".to_owned()));
+        assert!(!wrapper.has_kit_module("pack-alpine/unused_barn".to_owned()));
+        assert!(!wrapper.register_kit_module_from_immkit(
+            "pack-alpine".to_owned(),
+            "nonexistent".to_owned(),
+            "pack-alpine/nonexistent".to_owned(),
+            "default".to_owned(),
+        ));
+
+        wrapper.unload_kit_pack_immkit("pack-alpine".to_owned());
+        assert!(!wrapper.has_kit_pack_immkit("pack-alpine".to_owned()));
+        assert!(!wrapper.register_kit_module_from_immkit(
+            "pack-alpine".to_owned(),
+            "unused_barn".to_owned(),
+            "pack-alpine/unused_barn".to_owned(),
+            "default".to_owned(),
+        ));
     }
 }

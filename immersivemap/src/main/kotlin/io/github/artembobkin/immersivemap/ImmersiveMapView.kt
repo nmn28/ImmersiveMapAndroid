@@ -265,6 +265,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val nightIndices: IntArray,
     )
 
+    private class PendingKitImmKitModule(
+        val packName: String,
+        val moduleId: String,
+        val moduleKey: String,
+        val paletteId: String,
+    )
+
     private class PendingKitTileInstances(
         val tileKey: String,
         val tileLat: Double,
@@ -356,6 +363,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private val pendingWaterTiles = LinkedHashMap<String, PendingWaterTile>()
     private val pendingInstancedMeshes = LinkedHashMap<String, PendingInstancedMesh>()
     private val pendingInstancedBatches = LinkedHashMap<String, PendingInstancedBatch>()
+    private val pendingKitImmKitPacks = LinkedHashMap<String, ByteArray>()
+    private val pendingKitImmKitModules = LinkedHashMap<String, PendingKitImmKitModule>()
     private val pendingKitModules = LinkedHashMap<String, PendingKitModule>()
     private val pendingKitTileInstances = LinkedHashMap<String, PendingKitTileInstances>()
 
@@ -745,6 +754,25 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             pendingInstancedBatches.clear()
             for (batch in batches) {
                 made.setInstancedBatch(batch.batchKey, batch.assetId, batch.instances)
+            }
+        }
+        if (pendingKitImmKitPacks.isNotEmpty()) {
+            val packs = pendingKitImmKitPacks.entries.toList()
+            pendingKitImmKitPacks.clear()
+            for ((packName, bytes) in packs) {
+                made.loadKitPackImmkit(packName, bytes)
+            }
+        }
+        if (pendingKitImmKitModules.isNotEmpty()) {
+            val modules = pendingKitImmKitModules.values.toList()
+            pendingKitImmKitModules.clear()
+            for (module in modules) {
+                made.registerKitModuleFromImmkit(
+                    module.packName,
+                    module.moduleId,
+                    module.moduleKey,
+                    module.paletteId,
+                )
             }
         }
         if (pendingKitModules.isNotEmpty()) {
@@ -1489,6 +1517,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         render.post {
             val current = engine
             if (current == null) {
+                pendingKitImmKitModules.remove(moduleKey)
                 pendingKitModules[moduleKey] = PendingKitModule(
                     moduleKey = moduleKey,
                     paletteId = paletteId,
@@ -1497,6 +1526,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                     nightIndices = nightCopy,
                 )
             } else {
+                pendingKitImmKitModules.remove(moduleKey)
                 pendingKitModules.remove(moduleKey)
                 current.registerKitModule(
                     moduleKey,
@@ -1513,13 +1543,15 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Returns `true` if [moduleKey] is currently cached on the GPU (or queued for upload). */
     fun hasKitModule(moduleKey: String): Boolean {
         if (Looper.myLooper() == renderThread.looper) {
-            return engine?.hasKitModule(moduleKey) ?: pendingKitModules.containsKey(moduleKey)
+            return engine?.hasKitModule(moduleKey)
+                ?: (pendingKitModules.containsKey(moduleKey) || pendingKitImmKitModules.containsKey(moduleKey))
         }
         var result = false
         val done = CountDownLatch(1)
         val posted = render.post {
             try {
-                result = engine?.hasKitModule(moduleKey) ?: pendingKitModules.containsKey(moduleKey)
+                result = engine?.hasKitModule(moduleKey)
+                    ?: (pendingKitModules.containsKey(moduleKey) || pendingKitImmKitModules.containsKey(moduleKey))
             } finally {
                 done.countDown()
             }
@@ -1531,6 +1563,151 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             Thread.currentThread().interrupt()
         }
         return result
+    }
+
+    /**
+     * Validates and retains a raw `.immkit` binary pack in CPU memory without uploading unused
+     * module geometry to the GPU. Returns the number of modules in the pack, or `0` on error.
+     */
+    fun loadKitPackImmKit(packName: String, bytes: ByteArray): Int {
+        val bytesCopy = bytes.copyOf()
+        if (Looper.myLooper() == renderThread.looper) {
+            val current = engine
+            return if (current == null) {
+                val count = parseImmKitHeaderModuleCount(bytesCopy)
+                if (count > 0) pendingKitImmKitPacks[packName] = bytesCopy
+                count
+            } else {
+                pendingKitImmKitPacks.remove(packName)
+                current.loadKitPackImmkit(packName, bytesCopy).toInt()
+            }
+        }
+        var result = 0
+        val done = CountDownLatch(1)
+        val posted = render.post {
+            try {
+                val current = engine
+                result = if (current == null) {
+                    val count = parseImmKitHeaderModuleCount(bytesCopy)
+                    if (count > 0) pendingKitImmKitPacks[packName] = bytesCopy
+                    count
+                } else {
+                    pendingKitImmKitPacks.remove(packName)
+                    current.loadKitPackImmkit(packName, bytesCopy).toInt()
+                }
+            } finally {
+                done.countDown()
+            }
+        }
+        if (!posted) return 0
+        try {
+            done.await()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return result
+    }
+
+    /** Returns `true` if the `.immkit` pack [packName] is currently loaded (or queued for load). */
+    fun hasKitPackImmKit(packName: String): Boolean {
+        if (Looper.myLooper() == renderThread.looper) {
+            return engine?.hasKitPackImmkit(packName) ?: pendingKitImmKitPacks.containsKey(packName)
+        }
+        var result = false
+        val done = CountDownLatch(1)
+        val posted = render.post {
+            try {
+                result = engine?.hasKitPackImmkit(packName) ?: pendingKitImmKitPacks.containsKey(packName)
+            } finally {
+                done.countDown()
+            }
+        }
+        if (!posted) return false
+        try {
+            done.await()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return result
+    }
+
+    /**
+     * Uploads one module from a loaded `.immkit` pack directly into GPU buffers (zero per-vertex loop).
+     * Returns `true` if uploaded (or queued while the engine is initializing).
+     */
+    fun registerKitModuleFromImmKit(
+        packName: String,
+        moduleId: String,
+        moduleKey: String,
+        paletteId: String,
+    ): Boolean {
+        if (Looper.myLooper() == renderThread.looper) {
+            val current = engine
+            val ok = if (current == null) {
+                if (pendingKitImmKitPacks.containsKey(packName)) {
+                    pendingKitModules.remove(moduleKey)
+                    pendingKitImmKitModules[moduleKey] = PendingKitImmKitModule(
+                        packName = packName,
+                        moduleId = moduleId,
+                        moduleKey = moduleKey,
+                        paletteId = paletteId,
+                    )
+                    true
+                } else {
+                    false
+                }
+            } else {
+                pendingKitModules.remove(moduleKey)
+                pendingKitImmKitModules.remove(moduleKey)
+                current.registerKitModuleFromImmkit(packName, moduleId, moduleKey, paletteId)
+            }
+            if (ok) requestFrame()
+            return ok
+        }
+        var result = false
+        val done = CountDownLatch(1)
+        val posted = render.post {
+            try {
+                val current = engine
+                result = if (current == null) {
+                    if (pendingKitImmKitPacks.containsKey(packName)) {
+                        pendingKitModules.remove(moduleKey)
+                        pendingKitImmKitModules[moduleKey] = PendingKitImmKitModule(
+                            packName = packName,
+                            moduleId = moduleId,
+                            moduleKey = moduleKey,
+                            paletteId = paletteId,
+                        )
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    pendingKitModules.remove(moduleKey)
+                    pendingKitImmKitModules.remove(moduleKey)
+                    current.registerKitModuleFromImmkit(packName, moduleId, moduleKey, paletteId)
+                }
+            } finally {
+                done.countDown()
+            }
+        }
+        if (!posted) return false
+        try {
+            done.await()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        if (result) requestFrame()
+        return result
+    }
+
+    /** Releases the retained `.immkit` pack bytes for [packName] from CPU memory. */
+    fun unloadKitPackImmKit(packName: String) {
+        render.post {
+            pendingKitImmKitPacks.remove(packName)
+            pendingKitImmKitModules.entries.removeAll { it.value.packName == packName }
+            engine?.unloadKitPackImmkit(packName)
+        }
     }
 
     /**
@@ -2217,4 +2394,25 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         const val ERROR_TEXT_COLOR = 0xFFB0B0B0.toInt()
         const val ERROR_TEXT_SIZE_POINTS = 14f
     }
+}
+
+/**
+ * Reads the header module count of an `.immkit` v1 binary pack when queuing a load before
+ * the native engine is created (full validation still runs in Rust on `makeEngine`).
+ */
+internal fun parseImmKitHeaderModuleCount(bytes: ByteArray): Int {
+    if (bytes.size < 24) return 0
+    if (bytes[0] != 0x49.toByte() || bytes[1] != 0x4D.toByte() ||
+        bytes[2] != 0x4B.toByte() || bytes[3] != 0x54.toByte()
+    ) return 0
+    val version = (bytes[4].toInt() and 0xFF) or
+        ((bytes[5].toInt() and 0xFF) shl 8) or
+        ((bytes[6].toInt() and 0xFF) shl 16) or
+        ((bytes[7].toInt() and 0xFF) shl 24)
+    if (version != 1) return 0
+    val count = (bytes[8].toInt() and 0xFF) or
+        ((bytes[9].toInt() and 0xFF) shl 8) or
+        ((bytes[10].toInt() and 0xFF) shl 16) or
+        ((bytes[11].toInt() and 0xFF) shl 24)
+    return if (count > 0) count else 0
 }

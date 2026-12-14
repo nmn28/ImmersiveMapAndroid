@@ -136,6 +136,13 @@ class ImmersiveMapState internal constructor() {
         val nightIndices: IntArray,
     )
 
+    private class PendingKitImmKitModule(
+        val packName: String,
+        val moduleId: String,
+        val moduleKey: String,
+        val paletteId: String,
+    )
+
     private class PendingKitTileInstances(
         val tileKey: String,
         val tileLat: Double,
@@ -229,6 +236,8 @@ class ImmersiveMapState internal constructor() {
     private val pendingInstancedMeshes = LinkedHashMap<String, PendingInstancedMesh>()
     private val pendingInstancedBatches = LinkedHashMap<String, PendingInstancedBatch>()
     private val pendingKitPalettes = LinkedHashMap<String, PendingKitPalette>()
+    private val pendingKitImmKitPacks = LinkedHashMap<String, ByteArray>()
+    private val pendingKitImmKitModules = LinkedHashMap<String, PendingKitImmKitModule>()
     private val pendingKitModules = LinkedHashMap<String, PendingKitModule>()
     private val pendingKitTileInstances = LinkedHashMap<String, PendingKitTileInstances>()
 
@@ -841,6 +850,7 @@ class ImmersiveMapState internal constructor() {
     ) {
         val current = view
         if (current == null) {
+            pendingKitImmKitModules.remove(moduleKey)
             pendingKitModules[moduleKey] = PendingKitModule(
                 moduleKey = moduleKey,
                 paletteId = paletteId,
@@ -855,7 +865,68 @@ class ImmersiveMapState internal constructor() {
 
     /** Returns `true` if [moduleKey] is currently cached on the GPU (or queued for upload). */
     fun hasKitModule(moduleKey: String): Boolean =
-        view?.hasKitModule(moduleKey) ?: pendingKitModules.containsKey(moduleKey)
+        view?.hasKitModule(moduleKey)
+            ?: (pendingKitModules.containsKey(moduleKey) || pendingKitImmKitModules.containsKey(moduleKey))
+
+    /**
+     * Validates and retains a raw `.immkit` binary pack in CPU memory without uploading unused
+     * module geometry to the GPU. Returns the number of modules in the pack, or `0` on error.
+     */
+    fun loadKitPackImmKit(packName: String, bytes: ByteArray): Int {
+        val current = view
+        return if (current == null) {
+            val copy = bytes.copyOf()
+            val count = parseImmKitHeaderModuleCount(copy)
+            if (count > 0) pendingKitImmKitPacks[packName] = copy
+            count
+        } else {
+            current.loadKitPackImmKit(packName, bytes)
+        }
+    }
+
+    /** Returns `true` if the `.immkit` pack [packName] is currently loaded (or queued for load). */
+    fun hasKitPackImmKit(packName: String): Boolean =
+        view?.hasKitPackImmKit(packName) ?: pendingKitImmKitPacks.containsKey(packName)
+
+    /**
+     * Uploads one module from a loaded `.immkit` pack directly into GPU buffers (zero per-vertex loop).
+     * Returns `true` if uploaded (or queued while the map view is attaching).
+     */
+    fun registerKitModuleFromImmKit(
+        packName: String,
+        moduleId: String,
+        moduleKey: String,
+        paletteId: String,
+    ): Boolean {
+        val current = view
+        return if (current == null) {
+            if (pendingKitImmKitPacks.containsKey(packName)) {
+                pendingKitModules.remove(moduleKey)
+                pendingKitImmKitModules[moduleKey] = PendingKitImmKitModule(
+                    packName = packName,
+                    moduleId = moduleId,
+                    moduleKey = moduleKey,
+                    paletteId = paletteId,
+                )
+                true
+            } else {
+                false
+            }
+        } else {
+            current.registerKitModuleFromImmKit(packName, moduleId, moduleKey, paletteId)
+        }
+    }
+
+    /** Releases the retained `.immkit` pack bytes for [packName] from CPU memory. */
+    fun unloadKitPackImmKit(packName: String) {
+        val current = view
+        if (current == null) {
+            pendingKitImmKitPacks.remove(packName)
+            pendingKitImmKitModules.entries.removeAll { it.value.packName == packName }
+        } else {
+            current.unloadKitPackImmKit(packName)
+        }
+    }
 
     /**
      * Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
@@ -1479,6 +1550,25 @@ class ImmersiveMapState internal constructor() {
             pendingKitPalettes.clear()
             for (palette in palettes) {
                 view.setKitPaletteRgba(palette.paletteId, palette.rgba, palette.width, palette.height)
+            }
+        }
+        if (pendingKitImmKitPacks.isNotEmpty()) {
+            val packs = pendingKitImmKitPacks.entries.toList()
+            pendingKitImmKitPacks.clear()
+            for ((packName, bytes) in packs) {
+                view.loadKitPackImmKit(packName, bytes)
+            }
+        }
+        if (pendingKitImmKitModules.isNotEmpty()) {
+            val modules = pendingKitImmKitModules.values.toList()
+            pendingKitImmKitModules.clear()
+            for (module in modules) {
+                view.registerKitModuleFromImmKit(
+                    module.packName,
+                    module.moduleId,
+                    module.moduleKey,
+                    module.paletteId,
+                )
             }
         }
         if (pendingKitModules.isNotEmpty()) {
