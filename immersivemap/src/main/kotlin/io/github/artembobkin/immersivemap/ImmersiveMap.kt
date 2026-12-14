@@ -180,6 +180,8 @@ class ImmersiveMapState internal constructor() {
     private var pendingGroundReliefEnabled: Boolean? = null
     private var pendingModelArchiveUrl: String? = null
     private var hasPendingModelArchive = false
+    private var pendingLandmarkArchiveUrl: String? = null
+    private var hasPendingLandmarkArchive = false
     private var pendingHiddenBuildingIds: List<Long>? = null
     private var pendingProceduralCoveredTiles: List<FfiTileCoord>? = null
     private var pendingShadowsEnabled: Boolean? = null
@@ -368,6 +370,20 @@ class ImmersiveMapState internal constructor() {
             hasPendingModelArchive = true
         } else {
             current.setModelArchive(url)
+        }
+    }
+
+    /**
+     * Configures the dedicated PMTiles landmark horizon archive URL (HTTP(S) or `file://`), or null to disable.
+     * Applied on engine creation if called before the view/surface is ready, or immediately if live.
+     */
+    fun setLandmarkArchive(url: String?) {
+        val current = view
+        if (current == null) {
+            pendingLandmarkArchiveUrl = url
+            hasPendingLandmarkArchive = true
+        } else {
+            current.setLandmarkArchive(url)
         }
     }
 
@@ -1116,6 +1132,11 @@ class ImmersiveMapState internal constructor() {
             view.setModelArchive(pendingModelArchiveUrl)
             hasPendingModelArchive = false
             pendingModelArchiveUrl = null
+        }
+        if (hasPendingLandmarkArchive) {
+            view.setLandmarkArchive(pendingLandmarkArchiveUrl)
+            hasPendingLandmarkArchive = false
+            pendingLandmarkArchiveUrl = null
         }
         pendingHiddenBuildingIds?.let { view.setHiddenBuildingIds(it) }
         pendingHiddenBuildingIds = null

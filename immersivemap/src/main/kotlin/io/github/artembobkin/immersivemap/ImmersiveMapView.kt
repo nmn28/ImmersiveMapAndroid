@@ -305,6 +305,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private var groundReliefEnabled: Boolean? = null
     private var modelArchiveUrl: String? = null
     private var hasModelArchiveOverride = false
+    private var landmarkArchiveUrl: String? = null
+    private var hasLandmarkArchiveOverride = false
     private var hiddenBuildingIds: List<ULong>? = null
     private var proceduralCoveredTiles: List<FfiTileCoord>? = null
     private var shadowsEnabledOverride: Boolean? = null
@@ -520,6 +522,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
         if (hasModelArchiveOverride) {
             made.setModelArchive(modelArchiveUrl)
+        }
+        if (hasLandmarkArchiveOverride) {
+            made.setLandmarkArchive(landmarkArchiveUrl)
         }
         hiddenBuildingIds?.let { made.setHiddenBuildingIds(it) }
         proceduralCoveredTiles?.let { made.setProceduralCoveredTiles(it) }
@@ -900,6 +905,19 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             modelArchiveUrl = url
             hasModelArchiveOverride = true
             engine?.setModelArchive(url)
+        }
+        requestFrame()
+    }
+
+    /**
+     * Configures the dedicated PMTiles landmark horizon archive URL (HTTP(S) or `file://`), or null to disable.
+     * Applied on engine creation if called before the surface is ready, or immediately if live.
+     */
+    fun setLandmarkArchive(url: String?) {
+        render.post {
+            landmarkArchiveUrl = url
+            hasLandmarkArchiveOverride = true
+            engine?.setLandmarkArchive(url)
         }
         requestFrame()
     }

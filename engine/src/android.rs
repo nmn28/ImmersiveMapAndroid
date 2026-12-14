@@ -1365,6 +1365,11 @@ impl ImmersiveMapEngine {
         self.engine().set_model_archive(url);
     }
 
+    /// Configures the dedicated PMTiles landmark horizon archive URL (HTTP(S) or `file://`), or `None` to disable.
+    pub fn set_landmark_archive(&self, url: Option<String>) {
+        self.engine().set_landmark_archive(url);
+    }
+
     /// Number of 3D model tiles drawn in the most recent frame.
     pub fn model_tile_drawn_count(&self) -> u32 {
         self.engine().model_tile_drawn_count() as u32
