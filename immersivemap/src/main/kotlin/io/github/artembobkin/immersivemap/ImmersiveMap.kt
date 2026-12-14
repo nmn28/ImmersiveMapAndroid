@@ -121,6 +121,29 @@ class ImmersiveMapState internal constructor() {
         val instances: List<FfiEndureInstance>,
     )
 
+    private class PendingKitPalette(
+        val paletteId: String,
+        val rgba: ByteArray,
+        val width: Int,
+        val height: Int,
+    )
+
+    private class PendingKitModule(
+        val moduleKey: String,
+        val paletteId: String,
+        val vertices: FloatArray,
+        val stdIndices: IntArray,
+        val nightIndices: IntArray,
+    )
+
+    private class PendingKitTileInstances(
+        val tileKey: String,
+        val tileLat: Double,
+        val tileLng: Double,
+        val instances: FloatArray,
+        val rangesJson: String,
+    )
+
     private data class PendingUserLocation2D(
         val lng: Double,
         val lat: Double,
@@ -205,6 +228,9 @@ class ImmersiveMapState internal constructor() {
     private val pendingWaterTiles = LinkedHashMap<String, PendingWaterTile>()
     private val pendingInstancedMeshes = LinkedHashMap<String, PendingInstancedMesh>()
     private val pendingInstancedBatches = LinkedHashMap<String, PendingInstancedBatch>()
+    private val pendingKitPalettes = LinkedHashMap<String, PendingKitPalette>()
+    private val pendingKitModules = LinkedHashMap<String, PendingKitModule>()
+    private val pendingKitTileInstances = LinkedHashMap<String, PendingKitTileInstances>()
 
     /** Whether a label command is kept: null is itself a command, leaving the labels to the file. */
     private var hasPendingLabelsEnabled = false
@@ -782,6 +808,106 @@ class ImmersiveMapState internal constructor() {
         }
     }
 
+    // Tree-Pattern Pack-Building Kit Instancing
+
+    /**
+     * Uploads or replaces a shared sRGB pack palette texture (`Nearest` + `ClampToEdge`)
+     * referenced by pack-building kit modules via [paletteId].
+     */
+    fun setKitPaletteRgba(paletteId: String, rgba: ByteArray, width: Int, height: Int) {
+        val current = view
+        if (current == null) {
+            pendingKitPalettes[paletteId] = PendingKitPalette(
+                paletteId = paletteId,
+                rgba = rgba.copyOf(),
+                width = width,
+                height = height,
+            )
+        } else {
+            current.setKitPaletteRgba(paletteId, rgba, width, height)
+        }
+    }
+
+    /**
+     * Lazily registers or replaces a pack-building kit module mesh (`pos3 + normal3 + uv2`)
+     * with standard and night-lit submesh index lists referencing [paletteId].
+     */
+    fun registerKitModule(
+        moduleKey: String,
+        paletteId: String,
+        vertices: FloatArray,
+        stdIndices: IntArray,
+        nightIndices: IntArray = IntArray(0),
+    ) {
+        val current = view
+        if (current == null) {
+            pendingKitModules[moduleKey] = PendingKitModule(
+                moduleKey = moduleKey,
+                paletteId = paletteId,
+                vertices = vertices.copyOf(),
+                stdIndices = stdIndices.copyOf(),
+                nightIndices = nightIndices.copyOf(),
+            )
+        } else {
+            current.registerKitModule(moduleKey, paletteId, vertices, stdIndices, nightIndices)
+        }
+    }
+
+    /** Returns `true` if [moduleKey] is currently cached on the GPU (or queued for upload). */
+    fun hasKitModule(moduleKey: String): Boolean =
+        view?.hasKitModule(moduleKey) ?: pendingKitModules.containsKey(moduleKey)
+
+    /**
+     * Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
+     * grouped by `moduleKey` matching [rangesJson].
+     */
+    fun upsertKitTileInstances(
+        tileKey: String,
+        tileLat: Double,
+        tileLng: Double,
+        instances: FloatArray,
+        rangesJson: String,
+    ) {
+        val current = view
+        if (current == null) {
+            pendingKitTileInstances[tileKey] = PendingKitTileInstances(
+                tileKey = tileKey,
+                tileLat = tileLat,
+                tileLng = tileLng,
+                instances = instances.copyOf(),
+                rangesJson = rangesJson,
+            )
+        } else {
+            current.upsertKitTileInstances(tileKey, tileLat, tileLng, instances, rangesJson)
+        }
+    }
+
+    /** Removes a single tile's pack-building kit instance buffer by key. */
+    fun removeKitTileInstances(tileKey: String) {
+        val current = view
+        if (current == null) {
+            pendingKitTileInstances.remove(tileKey)
+        } else {
+            current.removeKitTileInstances(tileKey)
+        }
+    }
+
+    /** Clears all per-tile pack-building kit instance buffers. */
+    fun clearKitTileInstances() {
+        val current = view
+        if (current == null) {
+            pendingKitTileInstances.clear()
+        } else {
+            current.clearKitTileInstances()
+        }
+    }
+
+    /** Resident GPU memory used exclusively by procedural building and ground water tiles (bytes). */
+    fun getBuildingAndWaterGpuBytes(): Long = view?.getBuildingAndWaterGpuBytes() ?: 0L
+
+    /** Separate-category resident GPU memory stats across Endure world & 2D subsystems as camelCase JSON. */
+    fun getEndureGpuStatsJson(): String = view?.getEndureGpuStatsJson() ?: "{}"
+
     /** Updates volumetric precipitation, clouds, and lightning bolt state. */
     fun setWeatherState(weather: FfiEndureWeather) {
         val current = view
@@ -1346,6 +1472,39 @@ class ImmersiveMapState internal constructor() {
             pendingInstancedBatches.clear()
             for (batch in batches) {
                 view.setInstancedBatch(batch.batchKey, batch.assetId, batch.instances)
+            }
+        }
+        if (pendingKitPalettes.isNotEmpty()) {
+            val palettes = pendingKitPalettes.values.toList()
+            pendingKitPalettes.clear()
+            for (palette in palettes) {
+                view.setKitPaletteRgba(palette.paletteId, palette.rgba, palette.width, palette.height)
+            }
+        }
+        if (pendingKitModules.isNotEmpty()) {
+            val modules = pendingKitModules.values.toList()
+            pendingKitModules.clear()
+            for (module in modules) {
+                view.registerKitModule(
+                    module.moduleKey,
+                    module.paletteId,
+                    module.vertices,
+                    module.stdIndices,
+                    module.nightIndices,
+                )
+            }
+        }
+        if (pendingKitTileInstances.isNotEmpty()) {
+            val tiles = pendingKitTileInstances.values.toList()
+            pendingKitTileInstances.clear()
+            for (tile in tiles) {
+                view.upsertKitTileInstances(
+                    tile.tileKey,
+                    tile.tileLat,
+                    tile.tileLng,
+                    tile.instances,
+                    tile.rangesJson,
+                )
             }
         }
     }

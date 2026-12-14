@@ -30,11 +30,13 @@ use map_render::labels::atlases::LabelImages;
 use map_render::TileSettings;
 use map_render::{
     ClusterInputPoint, ClusterOutput, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig,
-    EndureInstanceInput, EndureLightningBolt, EndureMvtRouteHit, EndureOverlayVolume,
-    EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D,
-    EndurePolyline2D, EndurePrecipSpecies, EndureStylePreset, EndureVector2DHit,
-    EndureVector2DKind, EndureWeatherConfig, LabelLanguage, LabelSettings, MapEngine, MapSettings,
+    EndureGpuStats, EndureInstanceInput, EndureLightningBolt, EndureMvtRouteHit,
+    EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePin2D,
+    EndurePolygon2D, EndurePolyline2D, EndurePrecipSpecies, EndureStylePreset, EndureVector2DHit,
+    EndureVector2DKind, EndureWeatherConfig, KitTileRange, LabelLanguage, LabelSettings, MapEngine,
+    MapSettings,
 };
+use serde::{Deserialize, Serialize};
 #[cfg(target_os = "android")]
 use ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
@@ -884,6 +886,47 @@ impl From<FfiEndureStylePreset> for EndureStylePreset {
     }
 }
 
+#[derive(Deserialize)]
+struct KitTileRangeWire {
+    #[serde(alias = "moduleKey")]
+    module_key: String,
+    #[serde(alias = "firstInstance")]
+    first_instance: u32,
+    #[serde(alias = "instanceCount")]
+    instance_count: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EndureGpuStatsWire {
+    building_and_water_bytes: u64,
+    kit_palette_bytes: u64,
+    kit_palette_count: u32,
+    kit_module_bytes: u64,
+    kit_module_count: u32,
+    kit_tile_instance_bytes: u64,
+    kit_tile_count: u32,
+    kit_instance_count: u32,
+    props_and_other_bytes: u64,
+    total_bytes: u64,
+}
+
+fn serialize_endure_gpu_stats(stats: &EndureGpuStats) -> String {
+    let wire = EndureGpuStatsWire {
+        building_and_water_bytes: stats.building_and_water_bytes,
+        kit_palette_bytes: stats.kit_palette_bytes,
+        kit_palette_count: stats.kit_palette_count,
+        kit_module_bytes: stats.kit_module_bytes,
+        kit_module_count: stats.kit_module_count,
+        kit_tile_instance_bytes: stats.kit_tile_instance_bytes,
+        kit_tile_count: stats.kit_tile_count,
+        kit_instance_count: stats.kit_instance_count,
+        props_and_other_bytes: stats.props_and_other_bytes,
+        total_bytes: stats.total_bytes,
+    };
+    serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_owned())
+}
+
 /// What the app's code sets over the style file's labels: `None` leaves
 /// what the file says.
 #[derive(Default)]
@@ -1499,6 +1542,88 @@ impl ImmersiveMapEngine {
     /// Removes an instanced placement batch by key.
     pub fn remove_instanced_batch(&self, batch_key: String) -> bool {
         self.engine().remove_instanced_batch(&batch_key)
+    }
+
+    // ---- Tree-Pattern Pack-Building Kit Tiles ----
+
+    /// Uploads or replaces a shared sRGB pack palette texture (`Nearest` + `ClampToEdge`)
+    /// referenced by pack-building kit modules via `palette_id`.
+    pub fn set_kit_palette_rgba(&self, palette_id: String, rgba: Vec<u8>, width: u32, height: u32) {
+        self.engine()
+            .set_kit_palette_rgba(palette_id, &rgba, width, height);
+    }
+
+    /// Registers or replaces a pack-building kit module mesh (`pos3 + normal3 + uv2`)
+    /// with standard and night-lit submesh index lists.
+    pub fn register_kit_module(
+        &self,
+        module_key: String,
+        palette_id: String,
+        vertices: Vec<f32>,
+        std_indices: Vec<u32>,
+        night_indices: Vec<u32>,
+    ) {
+        self.engine().register_kit_module(
+            module_key,
+            palette_id,
+            &vertices,
+            &std_indices,
+            &night_indices,
+        );
+    }
+
+    /// Returns `true` if `module_key` is currently cached on the GPU.
+    pub fn has_kit_module(&self, module_key: String) -> bool {
+        self.engine().has_kit_module(&module_key)
+    }
+
+    /// Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
+    /// grouped by `module_key` matching `ranges_json` (`[{"moduleKey","firstInstance","instanceCount"}]`).
+    pub fn upsert_kit_tile_instances(
+        &self,
+        tile_key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        instances: Vec<f32>,
+        ranges_json: String,
+    ) {
+        let items: Vec<KitTileRangeWire> = match serde_json::from_str(&ranges_json) {
+            Ok(parsed) => parsed,
+            Err(why) => {
+                log::warn!("invalid kit tile ranges JSON for tile '{tile_key}': {why}");
+                return;
+            }
+        };
+        let ranges = items
+            .into_iter()
+            .map(|item| KitTileRange {
+                module_key: item.module_key,
+                first_instance: item.first_instance,
+                instance_count: item.instance_count,
+            })
+            .collect();
+        self.engine()
+            .upsert_kit_tile_instances(tile_key, tile_lat, tile_lng, &instances, ranges);
+    }
+
+    /// Removes a single tile's pack-building kit instance buffer by key.
+    pub fn remove_kit_tile_instances(&self, tile_key: String) {
+        let _ = self.engine().remove_kit_tile_instances(&tile_key);
+    }
+
+    /// Clears all per-tile pack-building kit instance buffers.
+    pub fn clear_kit_tile_instances(&self) {
+        self.engine().clear_kit_tile_instances();
+    }
+
+    /// Resident GPU memory used exclusively by procedural building and ground water tiles (bytes).
+    pub fn get_building_and_water_gpu_bytes(&self) -> u64 {
+        self.engine().endure_gpu_stats().building_and_water_bytes
+    }
+
+    /// Separate-category resident GPU memory stats across Endure world & 2D subsystems as camelCase JSON.
+    pub fn get_endure_gpu_stats_json(&self) -> String {
+        serialize_endure_gpu_stats(&self.engine().endure_gpu_stats())
     }
 
     /// Updates volumetric precipitation, clouds, and lightning bolt state.
@@ -2307,5 +2432,70 @@ mod tests {
         let wrapper = make_offscreen_wrapper();
         let backend = wrapper.backend_name();
         assert!(!backend.is_empty(), "backend_name() should report a non-empty GPU backend");
+    }
+
+    #[test]
+    fn ffi_wrapper_exercises_tree_pattern_kit_tile_apis() {
+        use map_render::ENDURE_KIT_TILE_VERTEX_FLOATS;
+
+        let wrapper = make_offscreen_wrapper();
+        assert!(wrapper.set_camera_position(46.0207, 7.7491, 16.5, 0.0, 0.0));
+        wrapper.engine().set_frame_time(Some(1.0));
+        let baseline_bldg_water_bytes = wrapper.get_building_and_water_gpu_bytes();
+
+        let palette_rgba = vec![
+            215u8, 110, 80, 255, 215, 110, 80, 255,
+            215, 110, 80, 255, 50, 65, 90, 255,
+        ];
+        wrapper.set_kit_palette_rgba("default".to_owned(), palette_rgba, 2, 2);
+
+        let kv = |x: f32, y: f32, z: f32, u: f32, v: f32| -> [f32; ENDURE_KIT_TILE_VERTEX_FLOATS] {
+            [x, y, z, 0.0, 0.0, 1.0, u, v]
+        };
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&kv(-5.0, -5.0, 10.0, 0.25, 0.25));
+        verts.extend_from_slice(&kv(5.0, -5.0, 10.0, 0.25, 0.25));
+        verts.extend_from_slice(&kv(5.0, 5.0, 10.0, 0.25, 0.25));
+        verts.extend_from_slice(&kv(-5.0, 5.0, 10.0, 0.25, 0.25));
+
+        assert!(!wrapper.has_kit_module("alpine/chalet".to_owned()));
+        wrapper.register_kit_module(
+            "alpine/chalet".to_owned(),
+            "default".to_owned(),
+            verts,
+            vec![0, 1, 2, 0, 2, 3],
+            vec![0, 1, 2],
+        );
+        assert!(wrapper.has_kit_module("alpine/chalet".to_owned()));
+
+        let instances = vec![
+            1.0, 0.0, 0.0, 12.0,
+            0.0, 1.0, 0.0, 18.0,
+            0.0, 0.0, 1.0, 5.0,
+            0.0, 0.0, 0.0, 0.0,
+        ];
+        let ranges_json = r#"[{"moduleKey":"alpine/chalet","firstInstance":0,"instanceCount":1}]"#.to_owned();
+        wrapper.upsert_kit_tile_instances(
+            "15/17089/11641".to_owned(),
+            46.0207,
+            7.7491,
+            instances,
+            ranges_json,
+        );
+        assert!(wrapper.render() >= 0);
+
+        // Building+water GPU bytes must exclude kit module/palette/tile buffers.
+        assert_eq!(wrapper.get_building_and_water_gpu_bytes(), baseline_bldg_water_bytes);
+        let stats_json = wrapper.get_endure_gpu_stats_json();
+        assert!(stats_json.contains("\"kitPaletteCount\":1"), "stats={stats_json}");
+        assert!(stats_json.contains("\"kitModuleCount\":1"), "stats={stats_json}");
+        assert!(stats_json.contains("\"kitTileCount\":1"), "stats={stats_json}");
+        assert!(stats_json.contains("\"kitInstanceCount\":1"), "stats={stats_json}");
+
+        wrapper.remove_kit_tile_instances("15/17089/11641".to_owned());
+        let after_remove = wrapper.get_endure_gpu_stats_json();
+        assert!(after_remove.contains("\"kitTileCount\":0"), "stats={after_remove}");
+
+        wrapper.clear_kit_tile_instances();
     }
 }
