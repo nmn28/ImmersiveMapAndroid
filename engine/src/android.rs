@@ -535,6 +535,20 @@ pub struct FfiScreenPoint {
     pub y: f32,
 }
 
+/// Local scene-space AABB in glTF metres for a loaded scene model, plus its
+/// vertical `height_meters` (`max_y - min_y`) and `foot_offset_meters` (`max(0, -min_y)`).
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiSceneModelBounds {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub max_z: f32,
+    pub height_meters: f32,
+    pub foot_offset_meters: f32,
+}
+
 /// Snapshot of the current camera state: `(latitude, longitude)` in degrees, `zoom`,
 /// `bearing` (radians), and `pitch` (radians).
 #[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
@@ -1512,6 +1526,23 @@ impl ImmersiveMapEngine {
         self.engine().remove_scene_model(id)
     }
 
+    /// Returns the local scene-space AABB in glTF metres for a loaded numeric-ID scene model,
+    /// or `None` before load or after removal.
+    pub fn scene_model_local_bounds(&self, id: u64) -> Option<FfiSceneModelBounds> {
+        self.engine()
+            .scene_model_local_bounds(id)
+            .map(|(min, max)| FfiSceneModelBounds {
+                min_x: min[0],
+                min_y: min[1],
+                min_z: min[2],
+                max_x: max[0],
+                max_y: max[1],
+                max_z: max[2],
+                height_meters: (max[1] - min[1]).max(0.0),
+                foot_offset_meters: (-min[1]).max(0.0),
+            })
+    }
+
     /// Configures the PMTiles 3D model archive URL (HTTP(S) or `file://`), or `None` to disable.
     pub fn set_model_archive(&self, url: Option<String>) {
         self.engine().set_model_archive(url);
@@ -2051,6 +2082,19 @@ impl ImmersiveMapEngine {
             .map(|(x, y)| FfiScreenPoint { x, y })
     }
 
+    /// Projects geographic `(lng, lat)` in degrees at `altitude_meters` above local ground
+    /// to device screen pixels `(x, y)`.
+    pub fn project_coordinate_at_altitude(
+        &self,
+        lng: f64,
+        lat: f64,
+        altitude_meters: f64,
+    ) -> Option<FfiScreenPoint> {
+        self.engine()
+            .project_coordinate_at_altitude(lng, lat, altitude_meters)
+            .map(|(x, y)| FfiScreenPoint { x, y })
+    }
+
     /// Unprojects device screen pixels `(screen_x, screen_y)` back to geographic `(lng, lat)` in degrees.
     pub fn unproject_point(&self, screen_x: f32, screen_y: f32) -> Option<FfiGeoPoint2> {
         self.engine()
@@ -2227,6 +2271,7 @@ mod tests {
         assert!(!wrapper.set_scene_model_visible(99, false));
         assert!(!wrapper.update_scene_model(99, 7.7491, 46.0207, 0.0, 0.0, 0.0, 0.0, 1.0, true, None));
         assert!(!wrapper.remove_scene_model(99));
+        assert_eq!(wrapper.scene_model_local_bounds(99), None);
         assert!(wrapper.set_scene_model_from_glb(99, vec![0, 1, 2], 7.7491, 46.0207, 0.0, 0.0, 0.0, 0.0, 1.0, true).is_err());
 
         // Environment + textures
@@ -2429,6 +2474,11 @@ mod tests {
         let pt = wrapper
             .project_coordinate(7.7491, 46.0207)
             .expect("center projects to screen");
+        let pt_alt0 = wrapper
+            .project_coordinate_at_altitude(7.7491, 46.0207, 0.0)
+            .expect("center at altitude 0 projects to screen");
+        assert!((pt.x - pt_alt0.x).abs() < 1e-3);
+        assert!((pt.y - pt_alt0.y).abs() < 1e-3);
         assert!((pt.x - 80.0).abs() < 2.0);
         assert!((pt.y - 80.0).abs() < 2.0);
         let unproj = wrapper

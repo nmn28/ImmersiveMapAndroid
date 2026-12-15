@@ -43,6 +43,7 @@ import io.github.artembobkin.immersivemap.engine.FfiEndureStylePreset
 import io.github.artembobkin.immersivemap.engine.FfiEndureVector2DHit
 import io.github.artembobkin.immersivemap.engine.FfiEndureWeather
 import io.github.artembobkin.immersivemap.engine.FfiGeoPoint2
+import io.github.artembobkin.immersivemap.engine.FfiSceneModelBounds
 import io.github.artembobkin.immersivemap.engine.FfiScreenPoint
 import io.github.artembobkin.immersivemap.engine.FfiTileCoord
 import io.github.artembobkin.immersivemap.engine.parseImmkitV2DirectoryJson
@@ -667,6 +668,20 @@ class ImmersiveMapState internal constructor() {
             current.removeSceneModel(id)
         }
     }
+
+    /**
+     * Returns the local scene-space AABB in glTF metres for a loaded numeric-ID scene model,
+     * or `null` before load or after removal.
+     */
+    fun sceneModelLocalBounds(id: Int): FfiSceneModelBounds? =
+        view?.sceneModelLocalBounds(id)
+
+    /**
+     * Returns the local scene-space AABB in glTF metres for a loaded numeric-ID scene model,
+     * or `null` before load or after removal.
+     */
+    fun sceneModelLocalBounds(id: Long): FfiSceneModelBounds? =
+        view?.sceneModelLocalBounds(id)
 
     // Endure World (T1-T7)
 
@@ -1366,6 +1381,13 @@ class ImmersiveMapState internal constructor() {
     /** Projects geographic `(lng, lat)` in degrees to device screen pixels `(x, y)`. */
     fun projectCoordinate(lng: Double, lat: Double): FfiScreenPoint? =
         view?.projectCoordinate(lng, lat)
+
+    /**
+     * Projects geographic `(lng, lat)` in degrees at [altitudeMeters] above local ground
+     * to device screen pixels `(x, y)`.
+     */
+    fun projectCoordinateAtAltitude(lng: Double, lat: Double, altitudeMeters: Double): FfiScreenPoint? =
+        view?.projectCoordinateAtAltitude(lng, lat, altitudeMeters)
 
     /** Unprojects device screen pixels `(screenX, screenY)` back to geographic `(lng, lat)` in degrees. */
     fun unprojectPoint(screenX: Float, screenY: Float): FfiGeoPoint2? =
