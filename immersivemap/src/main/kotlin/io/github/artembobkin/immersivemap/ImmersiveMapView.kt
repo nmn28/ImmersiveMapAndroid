@@ -29,6 +29,7 @@ import io.github.artembobkin.immersivemap.engine.FfiEndureCircle2D
 import io.github.artembobkin.immersivemap.engine.FfiEndureDrapedRoute
 import io.github.artembobkin.immersivemap.engine.FfiEndureEnvironment
 import io.github.artembobkin.immersivemap.engine.FfiEndureInstance
+import io.github.artembobkin.immersivemap.engine.FfiEndureKitBuildingPickSpan
 import io.github.artembobkin.immersivemap.engine.FfiEndureMvtRouteHit
 import io.github.artembobkin.immersivemap.engine.FfiEndureOverlayVolume
 import io.github.artembobkin.immersivemap.engine.FfiEndurePickResult
@@ -292,6 +293,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val tileLng: Double,
         val instances: FloatArray,
         val rangesJson: String,
+        val buildingSpans: List<FfiEndureKitBuildingPickSpan>,
     )
 
     private data class PendingUserLocation2D(
@@ -831,6 +833,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                     tile.tileLng,
                     tile.instances.asList(),
                     tile.rangesJson,
+                    tile.buildingSpans,
                 )
             }
         }
@@ -1896,7 +1899,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /**
      * Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
-     * grouped by `moduleKey` matching [rangesJson].
+     * grouped by `moduleKey` matching [rangesJson], together with optional per-building pick spans for
+     * relief-lifted ray picking.
      */
     fun upsertKitTileInstances(
         tileKey: String,
@@ -1904,8 +1908,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         tileLng: Double,
         instances: FloatArray,
         rangesJson: String,
+        buildingSpans: List<FfiEndureKitBuildingPickSpan> = emptyList(),
     ) {
         val instancesCopy = instances.copyOf()
+        val spansCopy = buildingSpans.toList()
         render.post {
             val current = engine
             if (current == null) {
@@ -1915,6 +1921,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                     tileLng = tileLng,
                     instances = instancesCopy,
                     rangesJson = rangesJson,
+                    buildingSpans = spansCopy,
                 )
             } else {
                 pendingKitTileInstances.remove(tileKey)
@@ -1924,6 +1931,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                     tileLng,
                     instancesCopy.asList(),
                     rangesJson,
+                    spansCopy,
                 )
             }
         }

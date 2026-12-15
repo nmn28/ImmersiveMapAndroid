@@ -31,11 +31,12 @@ use map_render::labels::atlases::LabelImages;
 use map_render::TileSettings;
 use map_render::{
     ClusterInputPoint, ClusterOutput, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig,
-    EndureGpuStats, EndureInstanceInput, EndureLightningBolt, EndureMvtRouteHit,
-    EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePin2D,
-    EndurePolygon2D, EndurePolyline2D, EndurePrecipSpecies, EndureStylePreset, EndureVector2DHit,
-    EndureVector2DKind, EndureWeatherConfig, ImmKitV2Directory, ImmKitV2Header, KitTileRange,
-    LabelLanguage, LabelSettings, MapEngine, MapSettings,
+    EndureGpuStats, EndureInstanceInput, EndureKitBuildingPickSpan, EndureLightningBolt,
+    EndureMvtRouteHit, EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind,
+    EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D, EndurePrecipSpecies,
+    EndureStylePreset, EndureVector2DHit, EndureVector2DKind, EndureWeatherConfig,
+    ImmKitV2Directory, ImmKitV2Header, KitTileRange, LabelLanguage, LabelSettings, MapEngine,
+    MapSettings,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "android")]
@@ -510,6 +511,10 @@ pub struct FfiEndurePickResult {
     pub lat: f64,
     pub elev_m: f32,
     pub distance_m: f32,
+    /// Model ID when picking an archive/landmark model from `ModelTileSubsystem`, else empty.
+    pub model_id: String,
+    /// Landmark slug (`lmk_*`) when picking a landmark model from `ModelTileSubsystem`, else empty.
+    pub landmark_slug: String,
 }
 
 impl From<EndurePickResult> for FfiEndurePickResult {
@@ -523,6 +528,37 @@ impl From<EndurePickResult> for FfiEndurePickResult {
             lat: v.lat,
             elev_m: v.elev_m,
             distance_m: v.distance_m,
+            model_id: v.model_id,
+            landmark_slug: v.landmark_slug,
+        }
+    }
+}
+
+/// Per-building Z-up tile-local AABB span (metres: `[east, north, up]`, base `min_z = 0.0`,
+/// top `max_z = top_y`) for relief-lifted ray picking of pack-building kit tiles.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiEndureKitBuildingPickSpan {
+    pub osm_id: u64,
+    pub seed: f32,
+    pub min_x: f32,
+    pub min_y: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub max_z: f32,
+}
+
+impl From<FfiEndureKitBuildingPickSpan> for EndureKitBuildingPickSpan {
+    fn from(v: FfiEndureKitBuildingPickSpan) -> Self {
+        Self {
+            osm_id: v.osm_id,
+            seed: v.seed,
+            min_x: v.min_x,
+            min_y: v.min_y,
+            min_z: v.min_z,
+            max_x: v.max_x,
+            max_y: v.max_y,
+            max_z: v.max_z,
         }
     }
 }
@@ -1808,7 +1844,10 @@ impl ImmersiveMapEngine {
     }
 
     /// Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
-    /// grouped by `module_key` matching `ranges_json` (`[{"moduleKey","firstInstance","instanceCount"}]`).
+    /// grouped by `module_key` matching `ranges_json` (`[{"moduleKey","firstInstance","instanceCount"}]`),
+    /// together with optional per-building pick spans for relief-lifted ray picking.
+    #[uniffi::method(default(building_spans = []))]
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_kit_tile_instances(
         &self,
         tile_key: String,
@@ -1816,6 +1855,7 @@ impl ImmersiveMapEngine {
         tile_lng: f64,
         instances: Vec<f32>,
         ranges_json: String,
+        building_spans: Vec<FfiEndureKitBuildingPickSpan>,
     ) {
         let items: Vec<KitTileRangeWire> = match serde_json::from_str(&ranges_json) {
             Ok(parsed) => parsed,
@@ -1832,8 +1872,11 @@ impl ImmersiveMapEngine {
                 instance_count: item.instance_count,
             })
             .collect();
-        self.engine()
-            .upsert_kit_tile_instances(tile_key, tile_lat, tile_lng, &instances, ranges);
+        let spans: Vec<EndureKitBuildingPickSpan> =
+            building_spans.into_iter().map(Into::into).collect();
+        self.engine().upsert_kit_tile_instances_with_spans(
+            tile_key, tile_lat, tile_lng, &instances, ranges, spans,
+        );
     }
 
     /// Removes a single tile's pack-building kit instance buffer by key.
@@ -2733,6 +2776,7 @@ mod tests {
             7.7491,
             instances,
             ranges_json,
+            vec![],
         );
         assert!(wrapper.render() >= 0);
 
@@ -2909,3 +2953,7 @@ mod tests {
         assert!(!wrapper.has_kit_module("pack-v2/chalet".to_owned()));
     }
 }
+
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "native_proofs.rs"]
+mod native_proofs;

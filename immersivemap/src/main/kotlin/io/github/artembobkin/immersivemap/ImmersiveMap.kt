@@ -33,6 +33,7 @@ import io.github.artembobkin.immersivemap.engine.FfiEndureCircle2D
 import io.github.artembobkin.immersivemap.engine.FfiEndureDrapedRoute
 import io.github.artembobkin.immersivemap.engine.FfiEndureEnvironment
 import io.github.artembobkin.immersivemap.engine.FfiEndureInstance
+import io.github.artembobkin.immersivemap.engine.FfiEndureKitBuildingPickSpan
 import io.github.artembobkin.immersivemap.engine.FfiEndureMvtRouteHit
 import io.github.artembobkin.immersivemap.engine.FfiEndureOverlayVolume
 import io.github.artembobkin.immersivemap.engine.FfiEndurePickResult
@@ -163,6 +164,7 @@ class ImmersiveMapState internal constructor() {
         val tileLng: Double,
         val instances: FloatArray,
         val rangesJson: String,
+        val buildingSpans: List<FfiEndureKitBuildingPickSpan>,
     )
 
     private data class PendingUserLocation2D(
@@ -1032,7 +1034,8 @@ class ImmersiveMapState internal constructor() {
 
     /**
      * Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
-     * grouped by `moduleKey` matching [rangesJson].
+     * grouped by `moduleKey` matching [rangesJson], together with optional per-building pick spans for
+     * relief-lifted ray picking.
      */
     fun upsertKitTileInstances(
         tileKey: String,
@@ -1040,6 +1043,7 @@ class ImmersiveMapState internal constructor() {
         tileLng: Double,
         instances: FloatArray,
         rangesJson: String,
+        buildingSpans: List<FfiEndureKitBuildingPickSpan> = emptyList(),
     ) {
         val current = view
         if (current == null) {
@@ -1049,9 +1053,10 @@ class ImmersiveMapState internal constructor() {
                 tileLng = tileLng,
                 instances = instances.copyOf(),
                 rangesJson = rangesJson,
+                buildingSpans = buildingSpans.toList(),
             )
         } else {
-            current.upsertKitTileInstances(tileKey, tileLat, tileLng, instances, rangesJson)
+            current.upsertKitTileInstances(tileKey, tileLat, tileLng, instances, rangesJson, buildingSpans)
         }
     }
 
@@ -1721,6 +1726,7 @@ class ImmersiveMapState internal constructor() {
                     tile.tileLng,
                     tile.instances,
                     tile.rangesJson,
+                    tile.buildingSpans,
                 )
             }
         }
