@@ -99,6 +99,7 @@ class ImmersiveMapState internal constructor() {
         val opaqueIndices: IntArray,
         val contactIndices: IntArray,
         val byteBudgetBytes: Long,
+        val buildingAnchors: FloatArray,
     )
 
     private class PendingWaterTile(
@@ -731,6 +732,7 @@ class ImmersiveMapState internal constructor() {
         opaqueIndices: IntArray,
         contactIndices: IntArray = IntArray(0),
         byteBudgetBytes: Long = 128L * 1024L * 1024L,
+        buildingAnchors: FloatArray = FloatArray(0),
     ) {
         val current = view
         if (current == null) {
@@ -742,6 +744,7 @@ class ImmersiveMapState internal constructor() {
                 opaqueIndices = opaqueIndices.copyOf(),
                 contactIndices = contactIndices.copyOf(),
                 byteBudgetBytes = byteBudgetBytes,
+                buildingAnchors = buildingAnchors.copyOf(),
             )
         } else {
             current.upsertProceduralBuildingTile(
@@ -752,6 +755,7 @@ class ImmersiveMapState internal constructor() {
                 opaqueIndices,
                 contactIndices,
                 byteBudgetBytes,
+                buildingAnchors,
             )
         }
     }
@@ -1613,6 +1617,7 @@ class ImmersiveMapState internal constructor() {
                     tile.opaqueIndices,
                     tile.contactIndices,
                     tile.byteBudgetBytes,
+                    tile.buildingAnchors,
                 )
             }
         }

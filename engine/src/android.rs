@@ -266,6 +266,10 @@ pub struct FfiEndureInstance {
     pub flags: u32,
     #[uniffi(default = 0)]
     pub pick_id: u64,
+    #[uniffi(default = false)]
+    pub relative_to_ground: bool,
+    #[uniffi(default = false)]
+    pub clamp_sea_level: bool,
 }
 
 impl From<FfiEndureInstance> for EndureInstanceInput {
@@ -281,6 +285,8 @@ impl From<FfiEndureInstance> for EndureInstanceInput {
             tint_rgb: [v.tint_r, v.tint_g, v.tint_b],
             flags: v.flags,
             pick_id: v.pick_id,
+            relative_to_ground: v.relative_to_ground,
+            clamp_sea_level: v.clamp_sea_level,
         }
     }
 }
@@ -1606,7 +1612,10 @@ impl ImmersiveMapEngine {
             .set_procedural_building_textures(&palette_rgba, pal_w, pal_h, &facade_rgba, fac_w, fac_h);
     }
 
-    /// Uploads or replaces a procedural building tile and enforces `byte_budget_bytes` via LRU eviction.
+    /// Uploads or replaces a procedural building tile (with optional per-building footprint anchors,
+    /// `6 floats` per building: `[centroidEastM, centroidNorthM, minEastM, minNorthM, maxEastM, maxNorthM]`,
+    /// for GPU displacement-terrain grounding) and enforces `byte_budget_bytes` via LRU eviction.
+    #[uniffi::method(default(building_anchors = []))]
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_procedural_building_tile(
         &self,
@@ -1617,15 +1626,17 @@ impl ImmersiveMapEngine {
         opaque_indices: Vec<u32>,
         contact_indices: Vec<u32>,
         byte_budget_bytes: u64,
+        building_anchors: Vec<f32>,
     ) {
         let budget = usize::try_from(byte_budget_bytes).unwrap_or(usize::MAX);
-        self.engine().upsert_procedural_building_tile(
+        self.engine().upsert_procedural_building_tile_with_anchors(
             key,
             tile_lat,
             tile_lng,
             &vertices,
             &opaque_indices,
             &contact_indices,
+            &building_anchors,
             budget,
         );
     }
@@ -2345,6 +2356,7 @@ mod tests {
             vec![0, 1, 2, 0, 2, 3],
             vec![],
             128 * 1024 * 1024,
+            vec![0.0, 0.0, -40.0, -40.0, 40.0, 40.0],
         );
 
         // Ground water tile
@@ -2384,6 +2396,8 @@ mod tests {
                 tint_b: 0.3,
                 flags: ENDURE_FLAG_WIND_ENABLED,
                 pick_id: 77,
+                relative_to_ground: true,
+                clamp_sea_level: false,
             }],
         );
 

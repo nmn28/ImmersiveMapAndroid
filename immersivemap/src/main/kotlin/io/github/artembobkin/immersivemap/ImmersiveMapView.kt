@@ -228,6 +228,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val opaqueIndices: IntArray,
         val contactIndices: IntArray,
         val byteBudgetBytes: ULong,
+        val buildingAnchors: FloatArray,
     )
 
     private class PendingWaterTile(
@@ -735,6 +736,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                     tile.opaqueIndices.map(Int::toUInt),
                     tile.contactIndices.map(Int::toUInt),
                     tile.byteBudgetBytes,
+                    tile.buildingAnchors.asList(),
                 )
             }
         }
@@ -1372,10 +1374,12 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         opaqueIndices: IntArray,
         contactIndices: IntArray = IntArray(0),
         byteBudgetBytes: Long = DEFAULT_PROCEDURAL_BUILDING_BUDGET_BYTES,
+        buildingAnchors: FloatArray = FloatArray(0),
     ) {
         val vertsCopy = vertices.copyOf()
         val opaqueCopy = opaqueIndices.copyOf()
         val contactCopy = contactIndices.copyOf()
+        val anchorsCopy = buildingAnchors.copyOf()
         val budget = byteBudgetBytes.coerceAtLeast(0L).toULong()
         render.post {
             val current = engine
@@ -1388,6 +1392,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                     opaqueIndices = opaqueCopy,
                     contactIndices = contactCopy,
                     byteBudgetBytes = budget,
+                    buildingAnchors = anchorsCopy,
                 )
             } else {
                 pendingBuildingTiles.remove(key)
@@ -1399,6 +1404,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                     opaqueCopy.map(Int::toUInt),
                     contactCopy.map(Int::toUInt),
                     budget,
+                    anchorsCopy.asList(),
                 )
             }
         }
