@@ -71,6 +71,16 @@ import kotlin.math.atan2
 class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = null) :
     SurfaceView(context, attrs), SurfaceHolder.Callback {
 
+    /** Active 3-tier render-on-demand pacing state. */
+    enum class RenderDemandTier {
+        /** Full display refresh rate (camera animating, active touch gesture, continuousRendering, tiles loading/fading). */
+        FULL,
+        /** Idle < 10 s with ambient animated effects (water, clouds, wind, routes, location pulse): 20 fps (50 ms interval). */
+        AMBIENT_20FPS,
+        /** Idle >= 10 s, paused via [onPause], or surface destroyed: 0 GPU frames. */
+        PAUSED,
+    }
+
     /**
      * Called on the render thread right before each frame advances animations
      * and renders, with the elapsed seconds since engine creation.
@@ -152,6 +162,26 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** The engine, null with no surface. Read and written on the render thread only. */
     private var engine: ImmersiveMapEngine? = null
     private var frameRequested = false
+
+    /** True while paused via [onPause]; prevents any Choreographer scheduling or GPU submissions. */
+    @Volatile
+    private var isPaused = false
+
+    /** True while a live `wgpu::Surface` is attached to [engine]. Render thread writes, any thread reads. */
+    @Volatile
+    private var surfaceAttached = false
+
+    /** True while at least one pointer is down on the map. */
+    @Volatile
+    private var activeTouchGesture = false
+
+    /** Monotonic `System.nanoTime()` of the last input, camera move, tile/scene change, or resume. */
+    @Volatile
+    private var lastActivityNanos: Long = System.nanoTime()
+
+    /** Most recent 3-tier render-on-demand state. */
+    @Volatile
+    private var currentRenderTier: RenderDemandTier = RenderDemandTier.PAUSED
 
     /**
      * Monotonic `System.nanoTime()` origin captured right when `ImmersiveMapEngine`
@@ -403,9 +433,23 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private fun engineNowSeconds(nowNanos: Long = System.nanoTime()): Double =
         (nowNanos - engineStartNanos).coerceAtLeast(0L) / NANOS_PER_SECOND
 
+    private fun markActivity(nowNanos: Long = System.nanoTime()) {
+        lastActivityNanos = nowNanos
+    }
+
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         frameRequested = false
+        frameDelayed = false
+        if (isPaused || !surfaceAttached) {
+            currentRenderTier = RenderDemandTier.PAUSED
+            return@FrameCallback
+        }
         engine?.let { engine ->
+            if (!engine.isSurfaceAttached()) {
+                surfaceAttached = false
+                currentRenderTier = RenderDemandTier.PAUSED
+                return@FrameCallback
+            }
             val nowSeconds = engineNowSeconds(frameTimeNanos)
             onBeforeFrame?.invoke(nowSeconds)
             // An animation moves the camera to the frame's time, and asks for the next frame while it goes on.
@@ -415,6 +459,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             val reliefRevision = engine.reliefRevision()
             if (reliefRevision > lastReliefRevision) {
                 lastReliefRevision = reliefRevision
+                markActivity(frameTimeNanos)
                 post { onReliefLoaded?.invoke() }
             }
             val now = engine.visibleCredits()
@@ -422,17 +467,35 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 credits = now
                 post { onCredits?.invoke(now) }
             }
-            // A camera animation, explicit continuous mode, dynamic Endure world effects, or label fade goes on at the next vsync.
-            if (animating || continuousRendering || engine.needsContinuousRedraw() || engine.isFading()) {
-                requestFrame()
-            } else if (engine.isLoading()) {
-                // Tiles are on their way: a frame a little later takes in the ones that landed.
-                requestFrame(LOADING_FRAME_DELAY_MILLIS)
+            // 3-tier Render-on-Demand policy:
+            // 1. FULL rate: camera moving/animating, active user gesture, avatar/continuousRendering, or tiles loading/fading.
+            val isFading = engine.isFading()
+            val isLoading = engine.isLoading()
+            if (animating || activeTouchGesture || continuousRendering || isFading) {
+                markActivity(frameTimeNanos)
+                currentRenderTier = RenderDemandTier.FULL
+                scheduleFrameOnRenderThread(0L)
+            } else if (isLoading) {
+                markActivity(frameTimeNanos)
+                currentRenderTier = RenderDemandTier.FULL
+                scheduleFrameOnRenderThread(LOADING_FRAME_DELAY_MILLIS)
             } else {
-                // Nothing is on its way, and a tile that failed is asked for again only by a
-                // frame: the one drawn when its pause is over. Without it the hole stays until
-                // the next gesture.
-                engine.retryAfterMillis()?.let { pause -> requestFrame(pause.coerceAtLeast(1L)) }
+                // 2. AMBIENT_20FPS (50 ms interval): idle < 10 s AND ambient animated effects exist.
+                // 3. PAUSED (0 fps): idle >= 10 s OR no ambient effects.
+                val idleNanos = (frameTimeNanos - lastActivityNanos).coerceAtLeast(0L)
+                val nextIdleNanos = idleNanos + IDLE_AMBIENT_INTERVAL_MILLIS * 1_000_000L
+                if (engine.hasAmbientAnimation() && nextIdleNanos <= IDLE_PAUSE_AFTER_NANOS) {
+                    currentRenderTier = RenderDemandTier.AMBIENT_20FPS
+                    scheduleFrameOnRenderThread(IDLE_AMBIENT_INTERVAL_MILLIS)
+                } else {
+                    currentRenderTier = RenderDemandTier.PAUSED
+                    // Nothing is on its way, and a tile that failed is asked for again only by a
+                    // frame: the one drawn when its pause is over. Without it the hole stays until
+                    // the next gesture.
+                    engine.retryAfterMillis()?.let { pause ->
+                        scheduleFrameOnRenderThread(pause.coerceAtLeast(1L))
+                    }
+                }
             }
         }
     }
@@ -566,6 +629,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             null
         }
         val made = engine ?: return
+        surfaceAttached = made.isSurfaceAttached()
         Log.w("3D-PERF", "backend=${made.backendName()}")
         engineStartNanos = System.nanoTime()
         report(null)
@@ -839,12 +903,96 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
     }
 
-    /** Destroys the engine, and stops its frames. Render thread. */
-    private fun destroyEngine() {
+    /** Stops any scheduled Choreographer frame callback on the render thread. Render thread. */
+    private fun stopFrameLoopOnRenderThread() {
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         frameRequested = false
+        frameDelayed = false
+        currentRenderTier = RenderDemandTier.PAUSED
+    }
+
+    /**
+     * Immediately stops the Choreographer render loop and detaches/drops the `wgpu::Surface`
+     * (and its `ANativeWindow`) so ZERO GPU submissions occur while paused or without a surface.
+     * Render thread.
+     */
+    private fun detachSurfaceOnRenderThread() {
+        stopFrameLoopOnRenderThread()
+        surfaceAttached = false
+        engine?.detachSurface()
+    }
+
+    /**
+     * Rebuilds the `wgpu::Surface` from the live Android [surface] (or creates the engine on first
+     * attach), keeping loaded GPU caches intact across pause/resume and surface recreation.
+     * Render thread.
+     */
+    private fun attachOrMakeEngineOnRenderThread() {
+        val activeSurface = surface ?: return
+        if (isPaused || !activeSurface.isValid) return
+        val current = engine
+        if (current == null) {
+            makeEngine()
+            surfaceAttached = engine?.isSurfaceAttached() == true
+            return
+        }
+        if (current.isSurfaceAttached()) {
+            surfaceAttached = true
+            return
+        }
+        val window = try {
+            NativeWindows.acquire(activeSurface)
+        } catch (failure: Throwable) {
+            report(failure.message ?: failure.toString(), failure)
+            return
+        }
+        if (window == 0L) {
+            val failure = IllegalStateException("The Surface has no native window.")
+            report(failure.message, failure)
+            return
+        }
+        try {
+            current.attachSurface(window, surfaceWidth.coerceAtLeast(1), surfaceHeight.coerceAtLeast(1))
+            surfaceAttached = current.isSurfaceAttached()
+            report(null)
+        } catch (_: Throwable) {
+            // Surface format changed or device lost: cleanly recreate the engine over the new Surface.
+            destroyEngine()
+            makeEngine()
+            surfaceAttached = engine?.isSurfaceAttached() == true
+        }
+    }
+
+    /** Destroys the engine, releases all GPU buffers/textures, and stops its frames. Render thread. */
+    private fun destroyEngine() {
+        stopFrameLoopOnRenderThread()
+        surfaceAttached = false
+        engine?.clearEndureResources()
         engine?.close()
         engine = null
+    }
+
+    /** Runs [block] synchronously on the render thread unless the thread has already exited. */
+    private fun runSyncOnRenderThread(block: () -> Unit) {
+        if (!renderThread.isAlive) return
+        if (Looper.myLooper() == renderThread.looper) {
+            block()
+            return
+        }
+        val done = CountDownLatch(1)
+        val posted = render.post {
+            try {
+                block()
+            } finally {
+                done.countDown()
+            }
+        }
+        if (!posted) return
+        try {
+            done.await()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     override fun onAttachedToWindow() {
@@ -858,26 +1006,35 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
     }
 
-    /** Asks for one frame at the next vsync. Any thread. */
-    fun requestFrame() = requestFrame(0L)
+    /** Schedules a frame on the render thread's Choreographer when live and unpaused. Render thread. */
+    private fun scheduleFrameOnRenderThread(delayMillis: Long) {
+        if (isPaused || !surfaceAttached || engine == null) return
+        val choreographer = Choreographer.getInstance()
+        // A delayed ambient/loading frame yields to an immediate vsync request on user activity.
+        if (frameRequested && frameDelayed && delayMillis == 0L) {
+            choreographer.removeFrameCallback(frameCallback)
+            frameRequested = false
+            frameDelayed = false
+        }
+        if (!frameRequested) {
+            frameRequested = true
+            frameDelayed = delayMillis > 0L
+            // The render thread's own choreographer: the frame is drawn on this thread.
+            choreographer.postFrameCallbackDelayed(frameCallback, delayMillis)
+        }
+    }
+
+    /** Marks activity (resetting the 10 s idle pause clock) and asks for one frame at the next vsync. Any thread. */
+    fun requestFrame() {
+        markActivity()
+        requestFrame(0L)
+    }
 
     /** Asks for one frame at the first vsync [delayMillis] from now. */
     private fun requestFrame(delayMillis: Long) {
+        if (isPaused) return
         render.post {
-            if (engine == null) return@post
-            val choreographer = Choreographer.getInstance()
-            // A frame waiting a little for tiles gives way to one wanted at the next vsync: a drag
-            // while tiles load is not held back by the wait.
-            if (frameRequested && frameDelayed && delayMillis == 0L) {
-                choreographer.removeFrameCallback(frameCallback)
-                frameRequested = false
-            }
-            if (!frameRequested) {
-                frameRequested = true
-                frameDelayed = delayMillis > 0L
-                // The render thread's own choreographer: the frame is drawn on this thread.
-                choreographer.postFrameCallbackDelayed(frameCallback, delayMillis)
-            }
+            scheduleFrameOnRenderThread(delayMillis)
         }
     }
 
@@ -2016,6 +2173,18 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Returns true when dynamic weather, water, wind sway, active routes, or label fades require continuous redraws. */
     fun needsContinuousRedraw(): Boolean = queryEngine(false) { it.needsContinuousRedraw() }
 
+    /** Returns true when ambient animated effects (water, clouds, wind, routes, location pulse) exist. */
+    fun hasAmbientAnimation(): Boolean = queryEngine(false) { it.hasAmbientAnimation() }
+
+    /** Total GPU frames rendered on this engine instance. */
+    fun frameCount(): Long = queryEngine(0L) { it.frameCount().toLong() }
+
+    /** Current 3-tier render-on-demand pacing state. */
+    fun renderTier(): RenderDemandTier = currentRenderTier
+
+    /** Whether a live `wgpu::Surface` is currently attached to the engine. */
+    fun isSurfaceAttached(): Boolean = surfaceAttached && !isPaused
+
     /** Returns the active GPU backend identifier (`"vulkan"`, `"gl"`, etc.), or `""` before engine init. */
     fun backendName(): String = queryEngine("") { it.backendName() }
 
@@ -2317,40 +2486,94 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         requestFrame()
     }
 
-    // The surface
+    // Lifecycle & Surface
+
+    /**
+     * Pauses rendering immediately (called from Activity/Fragment/Compose `ON_PAUSE`):
+     * stops the Choreographer render loop on the render thread and detaches/drops the
+     * `wgpu::Surface` synchronously so ZERO GPU submissions occur while paused.
+     */
+    fun onPause() {
+        isPaused = true
+        activeTouchGesture = false
+        runSyncOnRenderThread {
+            detachSurfaceOnRenderThread()
+        }
+    }
+
+    /**
+     * Resumes rendering (called from Activity/Fragment/Compose `ON_RESUME`):
+     * rebuilds the `wgpu::Surface` from the live Android `Surface` if present, resets the
+     * 10 s idle pause clock, and requests a fresh frame.
+     */
+    fun onResume() {
+        isPaused = false
+        markActivity()
+        render.post {
+            attachOrMakeEngineOnRenderThread()
+            if (surfaceAttached) {
+                currentRenderTier = RenderDemandTier.FULL
+                scheduleFrameOnRenderThread(0L)
+            }
+        }
+    }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         val surface = holder.surface
         val (width, height) = holder.surfaceFrame.let { it.width() to it.height() }
+        markActivity()
         render.post {
             this.surface = surface
             surfaceWidth = width
             surfaceHeight = height
-            makeEngine()
+            if (!isPaused) {
+                attachOrMakeEngineOnRenderThread()
+                if (surfaceAttached) {
+                    currentRenderTier = RenderDemandTier.FULL
+                    scheduleFrameOnRenderThread(0L)
+                }
+            }
         }
-        requestFrame()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        command { it.resize(width, height) }
+        val surface = holder.surface
+        markActivity()
+        render.post {
+            this.surface = surface
+            surfaceWidth = width
+            surfaceHeight = height
+            if (!isPaused) {
+                attachOrMakeEngineOnRenderThread()
+                engine?.resize(width, height)
+                if (surfaceAttached) {
+                    currentRenderTier = RenderDemandTier.FULL
+                    scheduleFrameOnRenderThread(0L)
+                }
+            }
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        // The surface is gone when this returns: the engine that draws to it is destroyed first.
-        val done = CountDownLatch(1)
-        render.post {
-            destroyEngine()
+        // The surface is gone when this returns: immediately stop Choreographer and detach/drop
+        // the `wgpu::Surface` synchronously so ZERO GPU submissions occur after this returns.
+        runSyncOnRenderThread {
+            detachSurfaceOnRenderThread()
             surface = null
-            done.countDown()
         }
-        done.await()
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        isPaused = true
+        activeTouchGesture = false
         if (listensToNetwork) {
             context.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback)
             listensToNetwork = false
+        }
+        runSyncOnRenderThread {
+            destroyEngine()
+            surface = null
         }
         renderThread.quitSafely()
     }
@@ -2428,8 +2651,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        markActivity()
         // A touch takes the camera from its animation, where it is.
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            activeTouchGesture = true
             command { it.cancelAnimations() }
             velocity?.recycle()
             velocity = VelocityTracker.obtain()
@@ -2442,6 +2667,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         drag.onTouchEvent(event)
         turn(event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            activeTouchGesture = false
             endDrag(event.actionMasked == MotionEvent.ACTION_UP)
         }
         return true
@@ -2584,6 +2810,12 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
         /** How long after a frame the next one comes while tiles are on their way. */
         const val LOADING_FRAME_DELAY_MILLIS = 50L
+
+        /** Idle ambient effects interval (20 fps = 50 ms) while idle < [IDLE_PAUSE_AFTER_NANOS]. */
+        const val IDLE_AMBIENT_INTERVAL_MILLIS = 50L
+
+        /** Idle duration after which ambient rendering pauses completely to 0 fps (10 s). */
+        const val IDLE_PAUSE_AFTER_NANOS = 10_000_000_000L
 
         /** Default procedural building tile GPU budget (128 MiB). */
         const val DEFAULT_PROCEDURAL_BUILDING_BUDGET_BYTES = 128L * 1024L * 1024L

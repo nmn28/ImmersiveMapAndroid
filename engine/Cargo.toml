@@ -28,24 +28,24 @@ assets = ["dep:map-assets", "dep:map-style-file"]
 [dependencies]
 uniffi = "0.33"
 # The shared engine code (github.com/nmn28/ImmersiveMapCore), pinned to a commit.
-map-render = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "9f891e4648b52153a16597721f27d00838f11ecd" }
+map-render = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "a875afd2922761e4c9437fe80ba645459c9056cb" }
 wgpu = "30"
 log = "0.4"
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The files of the core the app ships, for engine-assets alone: the library is handed their bytes.
-map-assets = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "9f891e4648b52153a16597721f27d00838f11ecd", optional = true }
+map-assets = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "a875afd2922761e4c9437fe80ba645459c9056cb", optional = true }
 # The day's and the night's style files the app ships, for engine-assets alone.
-map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "9f891e4648b52153a16597721f27d00838f11ecd", optional = true }
+map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "a875afd2922761e4c9437fe80ba645459c9056cb", optional = true }
 
 [dev-dependencies]
 flate2 = "1.1"
-map-frame = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "9f891e4648b52153a16597721f27d00838f11ecd" }
-map-geo = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "9f891e4648b52153a16597721f27d00838f11ecd" }
-map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "9f891e4648b52153a16597721f27d00838f11ecd" }
-model-tile = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "9f891e4648b52153a16597721f27d00838f11ecd" }
-pmtiles = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "9f891e4648b52153a16597721f27d00838f11ecd" }
+map-frame = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "a875afd2922761e4c9437fe80ba645459c9056cb" }
+map-geo = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "a875afd2922761e4c9437fe80ba645459c9056cb" }
+map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "a875afd2922761e4c9437fe80ba645459c9056cb" }
+model-tile = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "a875afd2922761e4c9437fe80ba645459c9056cb" }
+pmtiles = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "a875afd2922761e4c9437fe80ba645459c9056cb" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Only for the one call UniFFI cannot make: the native window of a Surface.

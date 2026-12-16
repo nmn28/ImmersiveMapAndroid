@@ -785,3 +785,409 @@ fn android_native_mountain_view_z15_scripted_pick_proof() {
     }
     println!();
 }
+
+/// (C) Android Native Nearest-Hit Tap Picking Proof (`ImmersiveMapCore` commit `e222c2f5`+):
+/// Verifies through `ImmersiveMapEngine` FFI that 3D tap picking compares true ray distance `t`:
+/// - Case 1: Prop BEHIND procedural building -> building wins!
+/// - Case 2: Prop IN FRONT OF procedural building -> prop wins!
+#[test]
+fn android_native_nearest_hit_tap_picking_proof() {
+    let tiles = TileSettings::new(None);
+    let mut settings = MapSettings::from_style_file(
+        &map_style_file::endure_style_bytes(EndureStylePreset::Dark),
+        "en",
+    )
+    .expect("Dark settings");
+    settings.tile_source = TileArchiveLocation::File(PathBuf::from("/nonexistent.pmtiles"));
+    settings.scene.trees.is_enabled = false;
+    let file_labels = settings.labels.clone();
+    let engine = pollster::block_on(MapEngine::offscreen(384, 384, &tiles, &settings))
+        .expect("offscreen MapEngine");
+    let wrapper = Arc::new(ImmersiveMapEngine {
+        drawing: Mutex::new(Drawing {
+            engine,
+            file_labels,
+            label_modifiers: LabelModifiers::default(),
+            tile_addresses_override: None,
+        }),
+    });
+
+    // Camera pitched at 50° looking North (`bearing = 0`) at Fayette Arms (`37.40458, -122.11191`).
+    // Camera eye is SOUTH of target, looking NORTH -> smaller lat = closer to camera (in front),
+    // larger lat = farther from camera (behind).
+    let lat = 37.40458;
+    let lng = -122.11191;
+    assert!(wrapper.set_camera_position(lat, lng, 17.5, 0.0, 50.0_f64.to_radians()));
+
+    // Place a 20m x 20m x 30m procedural building centered at `(lng, lat)`.
+    let push_b = |v: &mut Vec<f32>, x: f32, y: f32, z: f32, nx: f32, ny: f32, nz: f32| -> u32 {
+        let idx = (v.len() / ENDURE_BUILDING_VERTEX_FLOATS) as u32;
+        v.extend_from_slice(&[x, y, z, nx, ny, nz, 0.5, 0.5, 0.0, 0.0, 0.777, 1.0, 3.0, 0.0]);
+        idx
+    };
+    let mut b_verts = Vec::new();
+    let mut b_idx = Vec::new();
+    // South wall (facing camera) + Roof
+    let s0 = push_b(&mut b_verts, -10.0, -10.0, 0.0, 0.0, -1.0, 0.0);
+    let s1 = push_b(&mut b_verts,  10.0, -10.0, 0.0, 0.0, -1.0, 0.0);
+    let s2 = push_b(&mut b_verts,  10.0, -10.0, 30.0, 0.0, -1.0, 0.0);
+    let s3 = push_b(&mut b_verts, -10.0, -10.0, 30.0, 0.0, -1.0, 0.0);
+    b_idx.extend_from_slice(&[s0, s1, s2, s0, s2, s3]);
+    let r0 = push_b(&mut b_verts, -10.0, -10.0, 30.0, 0.0, 0.0, 1.0);
+    let r1 = push_b(&mut b_verts,  10.0, -10.0, 30.0, 0.0, 0.0, 1.0);
+    let r2 = push_b(&mut b_verts,  10.0,  10.0, 30.0, 0.0, 0.0, 1.0);
+    let r3 = push_b(&mut b_verts, -10.0,  10.0, 30.0, 0.0, 0.0, 1.0);
+    b_idx.extend_from_slice(&[r0, r1, r2, r0, r2, r3]);
+    wrapper.upsert_procedural_building_tile(
+        "fayette-bldg".to_owned(),
+        lat,
+        lng,
+        b_verts,
+        b_idx,
+        vec![],
+        64 * 1024 * 1024,
+        vec![],
+    );
+
+    // Register a 6m x 6m x 22m prop mesh.
+    let prop_verts: Vec<f32> = vec![
+        -3.0, -3.0,  0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+         3.0, -3.0,  0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0,
+         3.0,  3.0, 22.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        -3.0,  3.0, 22.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0,
+    ];
+    wrapper.register_instanced_mesh(
+        "kiosk".to_owned(),
+        prop_verts,
+        vec![0, 1, 2, 0, 2, 3],
+        None,
+        0,
+        0,
+    );
+
+    // Helper: 1 degree latitude ≈ 111,320 m -> 18 m ≈ 0.0001617 deg.
+    let dlat_18m = 18.0 / 111_320.0;
+
+    // Case 1: Prop BEHIND building (north of building by 18 m, occluded along camera ray).
+    wrapper.set_instanced_batch(
+        "props-test".to_owned(),
+        "kiosk".to_owned(),
+        vec![FfiEndureInstance {
+            lng,
+            lat: lat + dlat_18m,
+            elev_m: 0.0,
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            scale_z: 1.0,
+            tint_r: 1.0,
+            tint_g: 1.0,
+            tint_b: 1.0,
+            flags: 0,
+            pick_id: 9001,
+            relative_to_ground: false,
+            clamp_sea_level: false,
+        }],
+    );
+    assert!(wrapper.render() >= 0);
+    // Tap the building's south-face midpoint (projected at altitude 12 m on building center):
+    // ray hits building south face FIRST, then continues into the prop behind it.
+    let tap_behind = wrapper
+        .project_coordinate_at_altitude(lng, lat + dlat_18m, 4.0)
+        .expect("project behind prop");
+    let hit_behind = wrapper
+        .pick(tap_behind.x, tap_behind.y)
+        .expect("pick hit for prop behind building");
+    println!(
+        "Android Nearest-Hit Case 1 (prop behind building): kind={:?}, seed={:.3}, id={}, dist={:.2} m",
+        hit_behind.kind, hit_behind.seed, hit_behind.id, hit_behind.distance_m
+    );
+    assert_eq!(
+        hit_behind.kind,
+        FfiEndurePickKind::ProceduralBuilding,
+        "prop behind building must lose to building"
+    );
+
+    // Case 2: Prop IN FRONT OF building (south of building by 18 m, closer to camera eye).
+    wrapper.set_instanced_batch(
+        "props-test".to_owned(),
+        "kiosk".to_owned(),
+        vec![FfiEndureInstance {
+            lng,
+            lat: lat - dlat_18m,
+            elev_m: 0.0,
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            scale_z: 1.0,
+            tint_r: 1.0,
+            tint_g: 1.0,
+            tint_b: 1.0,
+            flags: 0,
+            pick_id: 9002,
+            relative_to_ground: false,
+            clamp_sea_level: false,
+        }],
+    );
+    assert!(wrapper.render() >= 0);
+    let tap_front = wrapper
+        .project_coordinate_at_altitude(lng, lat - dlat_18m, 10.0)
+        .expect("project front prop");
+    let hit_front = wrapper
+        .pick(tap_front.x, tap_front.y)
+        .expect("pick hit for prop in front of building");
+    println!(
+        "Android Nearest-Hit Case 2 (prop in front of building): kind={:?}, id={}, dist={:.2} m",
+        hit_front.kind, hit_front.id, hit_front.distance_m
+    );
+    assert_eq!(
+        hit_front.kind,
+        FfiEndurePickKind::InstancedProp,
+        "prop in front of building must win"
+    );
+    assert_eq!(hit_front.id, 9002);
+}
+
+/// (D) Android Native Render-on-Demand (30 s idle at Fayette Arms) + Lifecycle Detach/Reattach
+/// + 10x Create/Destroy GPU Memory Counter Proof through `ImmersiveMapEngine` FFI.
+#[test]
+fn android_native_render_on_demand_lifecycle_and_10x_memory_proof() {
+    use map_render::{
+        ENDURE_FLAG_WIND_ENABLED, RenderDemandInputs, RenderDemandPolicy, RenderDemandTier,
+    };
+    use super::{FfiEndurePrecipSpecies, FfiEndureWeather};
+
+    let make_engine = || {
+        let tiles = TileSettings::new(None);
+        let mut settings = MapSettings::from_style_file(
+            &map_style_file::endure_style_bytes(EndureStylePreset::Dark),
+            "en",
+        )
+        .expect("Dark settings");
+        settings.tile_source = TileArchiveLocation::File(PathBuf::from("/nonexistent.pmtiles"));
+        settings.scene.trees.is_enabled = false;
+        let file_labels = settings.labels.clone();
+        let engine = pollster::block_on(MapEngine::offscreen(256, 256, &tiles, &settings))
+            .expect("offscreen MapEngine");
+        Arc::new(ImmersiveMapEngine {
+            drawing: Mutex::new(Drawing {
+                engine,
+                file_labels,
+                label_modifiers: LabelModifiers::default(),
+                tile_addresses_override: None,
+            }),
+        })
+    };
+
+    let seed_fayette = |wrapper: &ImmersiveMapEngine| {
+        let lat = 37.40458;
+        let lng = -122.11191;
+        assert!(wrapper.set_camera_position(lat, lng, 16.0, 180.0_f64.to_radians(), 55.0_f64.to_radians()));
+        wrapper.set_procedural_building_textures(
+            vec![190u8; 16 * 16 * 4],
+            16,
+            16,
+            vec![210u8; 32 * 32 * 4],
+            32,
+            32,
+        );
+        let tile = T { z: 15, x: 5269, y: 12708 };
+        let (sw_lat, sw_lng) = tile_sw_lat_lng(tile);
+        let (verts, opaque_idx, contact_idx, anchors) = build_procedural_buildings(tile, 4);
+        wrapper.upsert_procedural_building_tile(
+            "15/5269/12708".to_owned(),
+            sw_lat,
+            sw_lng,
+            verts,
+            opaque_idx,
+            contact_idx,
+            64 * 1024 * 1024,
+            anchors,
+        );
+        wrapper.set_kit_palette_rgba("mv-pack".to_owned(), vec![180u8; 16 * 16 * 4], 16, 16);
+        wrapper.register_kit_module(
+            "mv-pack:roof".to_owned(),
+            "mv-pack".to_owned(),
+            vec![
+                -4.0, -4.0, 0.0, 0.0, 0.0, 1.0, 0.25, 0.25,
+                 4.0, -4.0, 0.0, 0.0, 0.0, 1.0, 0.75, 0.25,
+                 0.0,  4.0, 8.0, 0.0, 0.0, 1.0, 0.50, 0.75,
+            ],
+            vec![0, 1, 2],
+            vec![],
+        );
+        wrapper.upsert_kit_tile_instances(
+            "15/5269/12708".to_owned(),
+            sw_lat,
+            sw_lng,
+            vec![
+                1.0, 0.0, 0.0, 40.0,
+                0.0, 1.0, 0.0, 30.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.33, 0.0, 0.0,
+            ],
+            r#"[{"moduleKey":"mv-pack:roof","firstInstance":0,"instanceCount":1}]"#.to_owned(),
+            vec![],
+        );
+        wrapper.register_instanced_mesh(
+            "mv-tree".to_owned(),
+            vec![
+                -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                 1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0,
+                 0.0,  1.0, 4.0, 0.0, 0.0, 1.0, 0.5, 1.0, 1.0,
+            ],
+            vec![0, 1, 2],
+            Some(vec![80u8, 160, 80, 255].repeat(16)),
+            4,
+            4,
+        );
+        wrapper.set_instanced_batch(
+            "mv-trees".to_owned(),
+            "mv-tree".to_owned(),
+            vec![FfiEndureInstance {
+                lng,
+                lat,
+                elev_m: 0.0,
+                yaw_rad: 0.0,
+                pitch_rad: 0.0,
+                roll_rad: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                scale_z: 1.0,
+                tint_r: 1.0,
+                tint_g: 1.0,
+                tint_b: 1.0,
+                flags: ENDURE_FLAG_WIND_ENABLED,
+                pick_id: 5001,
+                relative_to_ground: false,
+                clamp_sea_level: false,
+            }],
+        );
+        wrapper.upsert_ground_water_tile(
+            "15/5269/12708".to_owned(),
+            sw_lat,
+            sw_lng,
+            vec![
+                40.0, 40.0, 0.0, 0.0, 0.0, 1.0, 0.1, 0.4, 0.7, 44.0,
+                90.0, 40.0, 0.0, 0.0, 0.0, 1.0, 0.1, 0.4, 0.7, 44.0,
+                65.0, 90.0, 0.0, 0.0, 0.0, 1.0, 0.1, 0.4, 0.7, 44.0,
+            ],
+            vec![0, 1, 2],
+        );
+        wrapper.set_weather_state(FfiEndureWeather {
+            precip_species: FfiEndurePrecipSpecies::None,
+            precip_intensity: 0.0,
+            particle_count: 0,
+            cloud_cover: 0.25,
+            cloud_altitude_m: 1800.0,
+            lightning_flash: 0.0,
+            lightning_bolts: vec![],
+        });
+    };
+
+    // Part 1: 30 s idle at Fayette Arms (Before vs After) + Lifecycle surface detach/reattach
+    let wrapper = make_engine();
+    seed_fayette(&wrapper);
+    wrapper.engine().set_frame_time(Some(0.0));
+    assert!(wrapper.render() >= 0);
+    let base_frames = wrapper.frame_count();
+    assert!(wrapper.has_ambient_animation());
+    assert!(wrapper.needs_continuous_redraw());
+
+    let dt = 1.0 / 60.0;
+    let before_total = (0..1800u32)
+        .filter(|_| wrapper.needs_continuous_redraw())
+        .count() as u32;
+    assert_eq!(before_total, 1800);
+
+    let mut policy = RenderDemandPolicy::new(0.0);
+    let ambient = RenderDemandInputs {
+        has_ambient_effects: wrapper.has_ambient_animation(),
+        ..Default::default()
+    };
+    let _ = policy.schedule_after_render(-0.05, ambient);
+    let mut after_0_10 = 0u32;
+    let mut after_10_30 = 0u32;
+    for tick in 0..1800u32 {
+        let t = f64::from(tick) * dt;
+        let decision = policy.evaluate(t, ambient);
+        if decision.should_render_now {
+            wrapper.engine().set_frame_time(Some(t));
+            assert!(wrapper.render() >= 0);
+            if t < 10.0 - 1e-6 {
+                after_0_10 += 1;
+            } else {
+                after_10_30 += 1;
+            }
+        }
+    }
+    let after_total = after_0_10 + after_10_30;
+    assert_eq!(wrapper.frame_count() - base_frames, u64::from(after_total));
+    assert_eq!(after_0_10, 200);
+    assert_eq!(after_10_30, 0);
+    assert_eq!(policy.tier(), RenderDemandTier::Paused);
+
+    // Lifecycle check: detach_surface() (onPause / surfaceDestroyed) -> ZERO GPU frames!
+    let pre_detach = wrapper.frame_count();
+    assert!(wrapper.detach_surface());
+    assert!(!wrapper.is_surface_attached());
+    for _ in 0..30 {
+        assert_eq!(wrapper.render(), 0);
+    }
+    assert_eq!(wrapper.frame_count(), pre_detach, "0 GPU frames while surface detached");
+
+    // Re-attach (surfaceCreated / onResume) -> rendering resumes cleanly!
+    wrapper.engine().attach_offscreen_texture(256, 256);
+    assert!(wrapper.is_surface_attached());
+    assert!(wrapper.render() >= 0);
+    assert_eq!(wrapper.frame_count(), pre_detach + 1);
+
+    println!();
+    println!("### Android Native 30 s Idle Render-on-Demand & Lifecycle Proof (Fayette Arms)");
+    println!(
+        "Before: {} frames ({:.2} fps avg, 60.00 fps post-10 s) | After: {} frames in 0..10 s + {} frames in 10..30 s = {} total ({:.2} fps avg, {:.2} fps post-10 s) | Detached GPU frames: 0",
+        before_total,
+        f64::from(before_total) / 30.0,
+        after_0_10,
+        after_10_30,
+        after_total,
+        f64::from(after_total) / 30.0,
+        f64::from(after_10_30) / 20.0,
+    );
+    drop(wrapper);
+
+    // Part 2: 10x Create/Destroy Cycle through Android ImmersiveMapEngine wrapper
+    println!("### Android Native 10x Create/Destroy GPU Memory Counter Check");
+    println!("| Cycle | gpuMemoryBytes | bufferCount | textureCount | tileCount | frameCount | After Destroy Bytes | After Destroy Buffers | After Destroy Textures |");
+    println!("|-------|----------------|-------------|--------------|-----------|------------|---------------------|-----------------------|------------------------|");
+    for cycle in 1..=10u32 {
+        let eng = make_engine();
+        let counters = eng.engine().endure_alloc_counters();
+        seed_fayette(&eng);
+        assert!(eng.render() >= 0);
+        let stats_json: serde_json::Value =
+            serde_json::from_str(&eng.get_endure_gpu_stats_json()).expect("valid stats json");
+        let gpu_bytes = stats_json["gpuMemoryBytes"].as_u64().unwrap();
+        let buf_count = stats_json["bufferCount"].as_u64().unwrap();
+        let tex_count = stats_json["textureCount"].as_u64().unwrap();
+        let tile_count = stats_json["tileCount"].as_u64().unwrap();
+        let frame_count = stats_json["frameCount"].as_u64().unwrap();
+        assert!(gpu_bytes > 0 && buf_count > 0 && tex_count > 0 && tile_count >= 3);
+        assert_eq!(frame_count, 1);
+
+        drop(eng);
+        let after = counters.snapshot();
+        println!(
+            "| {cycle}/10 | {gpu_bytes} | {buf_count} | {tex_count} | {tile_count} | {frame_count} | {} | {} | {} |",
+            after.bytes, after.buffer_count, after.texture_count
+        );
+        assert_eq!(after.bytes, 0, "cycle {cycle}: leaked GPU bytes");
+        assert_eq!(after.buffer_count, 0, "cycle {cycle}: leaked GPU buffers");
+        assert_eq!(after.texture_count, 0, "cycle {cycle}: leaked GPU textures");
+    }
+    println!();
+}

@@ -970,6 +970,11 @@ struct EndureGpuStatsWire {
     kit_module_refcounted_count: u32,
     props_and_other_bytes: u64,
     total_bytes: u64,
+    gpu_memory_bytes: u64,
+    buffer_count: u32,
+    texture_count: u32,
+    tile_count: u32,
+    frame_count: u64,
 }
 
 fn serialize_endure_gpu_stats(stats: &EndureGpuStats) -> String {
@@ -988,6 +993,11 @@ fn serialize_endure_gpu_stats(stats: &EndureGpuStats) -> String {
         kit_module_refcounted_count: stats.kit_module_refcounted_count,
         props_and_other_bytes: stats.props_and_other_bytes,
         total_bytes: stats.total_bytes,
+        gpu_memory_bytes: stats.gpu_memory_bytes,
+        buffer_count: stats.buffer_count,
+        texture_count: stats.texture_count,
+        tile_count: stats.tile_count,
+        frame_count: stats.frame_count,
     };
     serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_owned())
 }
@@ -1112,6 +1122,7 @@ impl LabelModifiers {
 }
 
 /// The engine with the window it draws to, which must outlive the surface made of it.
+/// Field declaration order guarantees `engine` (and its `wgpu::Surface`) is dropped BEFORE `window`.
 struct Drawing {
     engine: MapEngine,
     /// The labels as the style file states them, under the modifiers.
@@ -1120,7 +1131,11 @@ struct Drawing {
     /// Runtime tile address override, preserved across `set_style_file` calls.
     tile_addresses_override: Option<(String, u8)>,
     #[cfg(target_os = "android")]
-    _window: NativeWindow,
+    adapter: wgpu::Adapter,
+    #[cfg(target_os = "android")]
+    instance: wgpu::Instance,
+    #[cfg(target_os = "android")]
+    window: Option<NativeWindow>,
 }
 
 /// The settings of a style file's bytes, the names in `system_language` where the file names no language.
@@ -1226,7 +1241,7 @@ impl ImmersiveMapEngine {
             ))
             .map_err(&failed)?;
             let engine = pollster::block_on(MapEngine::with_adapter_and_surface(
-                adapter,
+                adapter.clone(),
                 surface,
                 width,
                 height,
@@ -1245,7 +1260,9 @@ impl ImmersiveMapEngine {
                     file_labels: settings.labels,
                     label_modifiers: LabelModifiers::default(),
                     tile_addresses_override,
-                    _window: window,
+                    adapter,
+                    instance,
+                    window: Some(window),
                 }),
             }))
         }
@@ -1275,6 +1292,67 @@ impl ImmersiveMapEngine {
 
     pub fn resize(&self, width: i32, height: i32) {
         self.engine().resize(width.max(1) as u32, height.max(1) as u32);
+    }
+
+    /// Detaches and drops the `wgpu::Surface` and releases the `ANativeWindow` reference
+    /// (called on Android `onPause` and `surfaceDestroyed`) so ZERO GPU submissions occur
+    /// while paused or without a valid surface.
+    pub fn detach_surface(&self) -> bool {
+        let mut drawing = self.drawing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let detached = drawing.engine.detach_surface();
+        #[cfg(target_os = "android")]
+        {
+            drawing.window = None;
+        }
+        detached
+    }
+
+    /// Rebuilds and attaches a fresh `wgpu::Surface` from a newly acquired `ANativeWindow`
+    /// (`NativeWindows.acquire`), called on Android `surfaceCreated` / `onResume`.
+    pub fn attach_surface(&self, window: i64, width: i32, height: i32) -> Result<(), MapEngineError> {
+        #[cfg(target_os = "android")]
+        {
+            let failed = |reason: String| {
+                log::error!("the surface could not be attached: {reason}");
+                MapEngineError::Creation { reason }
+            };
+            let pointer = NonNull::new(window as *mut ndk_sys::ANativeWindow)
+                .ok_or_else(|| failed("no native window".to_owned()))?;
+            // Safety: `window` is `NativeWindows.acquire`'s reference, handed over once.
+            let native_window = unsafe { NativeWindow::from_ptr(pointer) };
+            let mut drawing = self.drawing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Always drop any prior wgpu::Surface BEFORE releasing its ANativeWindow.
+            drawing.engine.detach_surface();
+            drawing.window = None;
+
+            let window_handle = AndroidNdkWindowHandle::new(native_window.ptr().cast());
+            let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(RawDisplayHandle::Android(AndroidDisplayHandle::new())),
+                raw_window_handle: RawWindowHandle::AndroidNdk(window_handle),
+            };
+            // Safety: `native_window` is kept in `drawing.window` and dropped only after `detach_surface` or `engine` drop.
+            let surface = unsafe { drawing.instance.create_surface_unsafe(target) }
+                .map_err(|error| failed(error.to_string()))?;
+            let adapter = drawing.adapter.clone();
+            drawing
+                .engine
+                .attach_surface(&adapter, surface, width.max(1) as u32, height.max(1) as u32)
+                .map_err(|error| failed(error.to_string()))?;
+            drawing.window = Some(native_window);
+            Ok(())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (window, width, height);
+            Err(MapEngineError::Creation {
+                reason: "attach_surface requires an Android ANativeWindow".to_owned(),
+            })
+        }
+    }
+
+    /// Returns `true` when a live render target (`wgpu::Surface` or offscreen texture) is attached.
+    pub fn is_surface_attached(&self) -> bool {
+        self.engine().is_surface_attached()
     }
 
     /// Draws a frame. The number of tiles drawn, -1 for a frame that failed.
@@ -2194,6 +2272,22 @@ impl ImmersiveMapEngine {
     /// Total GPU memory currently used by the Endure world subsystem (bytes).
     pub fn endure_gpu_bytes(&self) -> u64 {
         self.engine().endure_gpu_bytes()
+    }
+
+    /// Releases all dynamic Endure GPU resources (buildings, water, kits, props, routes, volumes).
+    pub fn clear_endure_resources(&self) {
+        self.engine().clear_endure_resources();
+    }
+
+    /// Total GPU frames rendered on this engine instance.
+    pub fn frame_count(&self) -> u64 {
+        self.engine().frame_count()
+    }
+
+    /// Returns `true` when ambient animated effects (water, `cloud_cover > 0.01`, precip, wind,
+    /// draped routes, or user-location pulse) exist. Used for 20 fps idle throttling -> 0 fps after 10 s.
+    pub fn has_ambient_animation(&self) -> bool {
+        self.engine().has_ambient_animation()
     }
 
     /// Returns `true` when dynamic weather, water, wind sway, active routes, or label fades require continuous redraws.

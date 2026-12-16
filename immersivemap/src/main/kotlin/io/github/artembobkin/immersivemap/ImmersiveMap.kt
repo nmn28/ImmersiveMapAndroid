@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,6 +27,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.artembobkin.immersivemap.engine.FfiCameraSnapshot
 import io.github.artembobkin.immersivemap.engine.FfiClusterInputPoint
 import io.github.artembobkin.immersivemap.engine.FfiClusterOutput
@@ -1138,6 +1142,35 @@ class ImmersiveMapState internal constructor() {
     /** Returns true when dynamic weather, water, wind sway, active routes, or label fades require continuous redraws. */
     fun needsContinuousRedraw(): Boolean = view?.needsContinuousRedraw() ?: false
 
+    /** Returns true when ambient animated effects (water, clouds, wind, routes, location pulse) exist. */
+    fun hasAmbientAnimation(): Boolean = view?.hasAmbientAnimation() ?: false
+
+    /** Total GPU frames rendered on this engine instance. */
+    fun frameCount(): Long = view?.frameCount() ?: 0L
+
+    /** Current 3-tier render-on-demand pacing state. */
+    fun renderTier(): ImmersiveMapView.RenderDemandTier =
+        view?.renderTier() ?: ImmersiveMapView.RenderDemandTier.PAUSED
+
+    /** Whether a live `wgpu::Surface` is currently attached to the engine. */
+    fun isSurfaceAttached(): Boolean = view?.isSurfaceAttached() ?: false
+
+    /**
+     * Pauses rendering immediately: stops the Choreographer render loop and detaches/drops the
+     * `wgpu::Surface` synchronously so ZERO GPU submissions occur while paused.
+     */
+    fun onPause() {
+        view?.onPause()
+    }
+
+    /**
+     * Resumes rendering: rebuilds the `wgpu::Surface` from the live Android `Surface` if present
+     * and requests a fresh frame.
+     */
+    fun onResume() {
+        view?.onResume()
+    }
+
     /** Returns the active GPU backend identifier (`"vulkan"`, `"gl"`, etc.), or `""` before engine init. */
     fun backendName(): String = view?.backendName() ?: ""
 
@@ -1780,7 +1813,21 @@ fun ImmersiveMap(
     onLongPress: ((lng: Double, lat: Double, screenX: Float, screenY: Float) -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var credits by remember { mutableStateOf(emptyList<String>()) }
+    DisposableEffect(lifecycleOwner, state) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> state.onPause()
+                Lifecycle.Event.ON_RESUME -> state.onResume()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
     Box(modifier) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
