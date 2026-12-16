@@ -105,6 +105,8 @@ class ImmersiveMapState internal constructor() {
         val contactIndices: IntArray,
         val byteBudgetBytes: Long,
         val buildingAnchors: FloatArray,
+        val buildingSpans: List<FfiEndureKitBuildingPickSpan>,
+        val onError: ((String) -> Unit)? = null,
     )
 
     private class PendingWaterTile(
@@ -448,6 +450,12 @@ class ImmersiveMapState internal constructor() {
     fun modelTileDrawnCount(): Int = view?.modelTileDrawnCount() ?: 0
 
     /**
+     * Total Endure instanced prop/tree instances actively scheduled for drawing in the last frame
+     * (after distance culling and archive-model footprint suppression).
+     */
+    fun endureDrawnInstancedPropCount(): Int = view?.endureDrawnInstancedPropCount() ?: 0
+
+    /**
      * Suppresses plain extruded buildings for the given OSM IDs (raw 44-bit or Protomaps feature IDs).
      */
     fun setHiddenBuildingIds(ids: List<Long>) {
@@ -729,7 +737,11 @@ class ImmersiveMapState internal constructor() {
         }
     }
 
-    /** Uploads or replaces a procedural building tile and enforces [byteBudgetBytes] via LRU eviction. */
+    /**
+     * Uploads or replaces a procedural building tile (strictly v2 14-float vertex layout, with
+     * optional per-building footprint anchors and pick spans for non-zero `osmId` ray picking)
+     * and enforces [byteBudgetBytes] via LRU eviction.
+     */
     fun upsertProceduralBuildingTile(
         key: String,
         tileLat: Double,
@@ -739,6 +751,8 @@ class ImmersiveMapState internal constructor() {
         contactIndices: IntArray = IntArray(0),
         byteBudgetBytes: Long = 128L * 1024L * 1024L,
         buildingAnchors: FloatArray = FloatArray(0),
+        buildingSpans: List<FfiEndureKitBuildingPickSpan> = emptyList(),
+        onError: ((String) -> Unit)? = null,
     ) {
         val current = view
         if (current == null) {
@@ -751,6 +765,8 @@ class ImmersiveMapState internal constructor() {
                 contactIndices = contactIndices.copyOf(),
                 byteBudgetBytes = byteBudgetBytes,
                 buildingAnchors = buildingAnchors.copyOf(),
+                buildingSpans = buildingSpans.toList(),
+                onError = onError,
             )
         } else {
             current.upsertProceduralBuildingTile(
@@ -762,6 +778,8 @@ class ImmersiveMapState internal constructor() {
                 contactIndices,
                 byteBudgetBytes,
                 buildingAnchors,
+                buildingSpans,
+                onError,
             )
         }
     }
@@ -1656,6 +1674,8 @@ class ImmersiveMapState internal constructor() {
                     tile.contactIndices,
                     tile.byteBudgetBytes,
                     tile.buildingAnchors,
+                    tile.buildingSpans,
+                    tile.onError,
                 )
             }
         }

@@ -7,7 +7,8 @@
 //! from the view's render thread; the lock UniFFI's objects need is never
 //! contended. A call that fails logs why and leaves the engine as it was,
 //! except the constructor, `set_style_file`, `set_skinned_model_from_glb`,
-//! and `set_scene_model_from_glb`, which throw `MapEngineError`.
+//! `set_scene_model_from_glb`, and `upsert_procedural_building_tile`, which
+//! throw `MapEngineError`.
 //!
 //! Every setting of the map is a style file's (.imstyle): the engine is made
 //! with one and holds no value of its own. What the app's code sets beside
@@ -71,7 +72,8 @@ pub extern "system" fn Java_io_github_artembobkin_immersivemap_NativeWindows_acq
     }
 }
 
-/// Why an engine could not be made, a style file not taken, or a 3D model not loaded.
+/// Why an engine could not be made, a style file not taken, a 3D model not
+/// loaded, or a procedural building tile buffer rejected.
 #[derive(Debug, uniffi::Error)]
 pub enum MapEngineError {
     /// The window, the GPU or the device refused: the reason says which.
@@ -81,6 +83,9 @@ pub enum MapEngineError {
     StyleFile { reason: String },
     /// A 3D scene model (GLB) could not be parsed or uploaded.
     SceneModel { reason: String },
+    /// A procedural building tile buffer failed strict v2 (14-float) layout validation
+    /// (for example legacy v1 12-float vertices or out-of-bounds indices).
+    BuildingTile { reason: String },
 }
 
 impl std::fmt::Display for MapEngineError {
@@ -89,6 +94,9 @@ impl std::fmt::Display for MapEngineError {
             Self::Creation { reason } => write!(f, "the engine could not be made: {reason}"),
             Self::StyleFile { reason } => write!(f, "the style file could not be read: {reason}"),
             Self::SceneModel { reason } => write!(f, "the scene model could not be loaded: {reason}"),
+            Self::BuildingTile { reason } => {
+                write!(f, "the procedural building tile could not be uploaded: {reason}")
+            }
         }
     }
 }
@@ -1728,8 +1736,12 @@ impl ImmersiveMapEngine {
 
     /// Uploads or replaces a procedural building tile (with optional per-building footprint anchors,
     /// `6 floats` per building: `[centroidEastM, centroidNorthM, minEastM, minNorthM, maxEastM, maxNorthM]`,
-    /// for GPU displacement-terrain grounding) and enforces `byte_budget_bytes` via LRU eviction.
-    #[uniffi::method(default(building_anchors = []))]
+    /// for GPU displacement-terrain grounding, and optional per-building pick spans for non-zero
+    /// `osm_id` ray picking) and enforces `byte_budget_bytes` via LRU eviction.
+    ///
+    /// Strictly requires the v2 14-float vertex layout (`pos3 + normal3 + uv2 + wall_uv2 + seed_facade4`);
+    /// legacy v1 (12-float) and wrong-stride/out-of-bounds buffers fail loudly with `MapEngineError::BuildingTile`.
+    #[uniffi::method(default(building_anchors = [], building_spans = []))]
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_procedural_building_tile(
         &self,
@@ -1741,18 +1753,27 @@ impl ImmersiveMapEngine {
         contact_indices: Vec<u32>,
         byte_budget_bytes: u64,
         building_anchors: Vec<f32>,
-    ) {
+        building_spans: Vec<FfiEndureKitBuildingPickSpan>,
+    ) -> Result<(), MapEngineError> {
         let budget = usize::try_from(byte_budget_bytes).unwrap_or(usize::MAX);
-        self.engine().upsert_procedural_building_tile_with_anchors(
-            key,
-            tile_lat,
-            tile_lng,
-            &vertices,
-            &opaque_indices,
-            &contact_indices,
-            &building_anchors,
-            budget,
-        );
+        let spans: Vec<EndureKitBuildingPickSpan> =
+            building_spans.into_iter().map(Into::into).collect();
+        self.engine()
+            .try_upsert_procedural_building_tile_with_spans(
+                key,
+                tile_lat,
+                tile_lng,
+                &vertices,
+                &opaque_indices,
+                &contact_indices,
+                &building_anchors,
+                spans,
+                budget,
+            )
+            .map_err(|reason| {
+                log::error!("procedural building tile rejected: {reason}");
+                MapEngineError::BuildingTile { reason }
+            })
     }
 
     /// Removes a procedural building tile by key.
@@ -1807,6 +1828,12 @@ impl ImmersiveMapEngine {
     /// Removes an instanced placement batch by key.
     pub fn remove_instanced_batch(&self, batch_key: String) -> bool {
         self.engine().remove_instanced_batch(&batch_key)
+    }
+
+    /// Total instanced prop/tree instances actively scheduled for drawing in the last frame
+    /// (after distance culling and archive-model footprint suppression).
+    pub fn endure_drawn_instanced_prop_count(&self) -> u32 {
+        self.engine().endure_drawn_instanced_prop_count()
     }
 
     // ---- Tree-Pattern Pack-Building Kit Tiles ----
@@ -2485,16 +2512,28 @@ mod tests {
         b_verts.extend_from_slice(&bv(40.0, -40.0, 25.0));
         b_verts.extend_from_slice(&bv(40.0, 40.0, 25.0));
         b_verts.extend_from_slice(&bv(-40.0, 40.0, 25.0));
-        wrapper.upsert_procedural_building_tile(
-            "15/17089/11641".to_owned(),
-            46.0207,
-            7.7491,
-            b_verts,
-            vec![0, 1, 2, 0, 2, 3],
-            vec![],
-            128 * 1024 * 1024,
-            vec![0.0, 0.0, -40.0, -40.0, 40.0, 40.0],
-        );
+        wrapper
+            .upsert_procedural_building_tile(
+                "15/17089/11641".to_owned(),
+                46.0207,
+                7.7491,
+                b_verts,
+                vec![0, 1, 2, 0, 2, 3],
+                vec![],
+                128 * 1024 * 1024,
+                vec![0.0, 0.0, -40.0, -40.0, 40.0, 40.0],
+                vec![FfiEndureKitBuildingPickSpan {
+                    osm_id: 987_654_321,
+                    seed: 0.4242,
+                    min_x: -40.0,
+                    min_y: -40.0,
+                    min_z: 0.0,
+                    max_x: 40.0,
+                    max_y: 40.0,
+                    max_z: 25.0,
+                }],
+            )
+            .expect("valid v2 procedural building tile uploads");
 
         // Ground water tile
         let wv = |x: f32, y: f32| -> [f32; ENDURE_WATER_VERTEX_FLOATS] {
@@ -2594,6 +2633,7 @@ mod tests {
         assert!(wrapper.render() >= 0);
         let hit = wrapper.pick(80.0, 80.0).expect("building pick");
         assert_eq!(hit.kind, FfiEndurePickKind::ProceduralBuilding);
+        assert_eq!(hit.id, 987_654_321);
         assert_eq!(hit.tile_key, "15/17089/11641");
         assert!((hit.seed - 0.4242).abs() < 1e-4);
 

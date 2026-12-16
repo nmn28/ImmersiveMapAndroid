@@ -260,6 +260,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val contactIndices: IntArray,
         val byteBudgetBytes: ULong,
         val buildingAnchors: FloatArray,
+        val buildingSpans: List<FfiEndureKitBuildingPickSpan>,
+        val onError: ((String) -> Unit)? = null,
     )
 
     private class PendingWaterTile(
@@ -794,16 +796,23 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             val tiles = pendingBuildingTiles.values.toList()
             pendingBuildingTiles.clear()
             for (tile in tiles) {
-                made.upsertProceduralBuildingTile(
-                    tile.key,
-                    tile.tileLat,
-                    tile.tileLng,
-                    tile.vertices.asList(),
-                    tile.opaqueIndices.map(Int::toUInt),
-                    tile.contactIndices.map(Int::toUInt),
-                    tile.byteBudgetBytes,
-                    tile.buildingAnchors.asList(),
-                )
+                try {
+                    made.upsertProceduralBuildingTile(
+                        tile.key,
+                        tile.tileLat,
+                        tile.tileLng,
+                        tile.vertices.asList(),
+                        tile.opaqueIndices.map(Int::toUInt),
+                        tile.contactIndices.map(Int::toUInt),
+                        tile.byteBudgetBytes,
+                        tile.buildingAnchors.asList(),
+                        tile.buildingSpans,
+                    )
+                } catch (failure: MapEngineException) {
+                    val reason = failure.message ?: failure.toString()
+                    Log.e("ImmersiveMap", "upsertProceduralBuildingTile(${tile.key}) failed: $reason", failure)
+                    tile.onError?.let { callback -> post { callback(reason) } }
+                }
             }
         }
         if (pendingWaterTiles.isNotEmpty()) {
@@ -1202,6 +1211,12 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     fun modelTileDrawnCount(): Int = queryEngine(0) { it.modelTileDrawnCount().toInt() }
 
     /**
+     * Total Endure instanced prop/tree instances actively scheduled for drawing in the last frame
+     * (after distance culling and archive-model footprint suppression).
+     */
+    fun endureDrawnInstancedPropCount(): Int = queryEngine(0) { it.endureDrawnInstancedPropCount().toInt() }
+
+    /**
      * Suppresses plain extruded buildings for the given OSM IDs (raw 44-bit or Protomaps feature IDs).
      */
     fun setHiddenBuildingIds(ids: List<Long>) {
@@ -1524,7 +1539,12 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     }
 
     /**
-     * Uploads or replaces a procedural building tile and enforces [byteBudgetBytes] via LRU eviction.
+     * Uploads or replaces a procedural building tile (strictly v2 14-float vertex layout, with
+     * optional per-building footprint anchors and pick spans for non-zero `osmId` ray picking)
+     * and enforces [byteBudgetBytes] via LRU eviction.
+     *
+     * Legacy v1 (12-float) and wrong-stride/out-of-bounds buffers are rejected loudly in native
+     * code, logged at `Log.e`, and reported to [onError] on the main thread.
      */
     fun upsertProceduralBuildingTile(
         key: String,
@@ -1535,11 +1555,14 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         contactIndices: IntArray = IntArray(0),
         byteBudgetBytes: Long = DEFAULT_PROCEDURAL_BUILDING_BUDGET_BYTES,
         buildingAnchors: FloatArray = FloatArray(0),
+        buildingSpans: List<FfiEndureKitBuildingPickSpan> = emptyList(),
+        onError: ((String) -> Unit)? = null,
     ) {
         val vertsCopy = vertices.copyOf()
         val opaqueCopy = opaqueIndices.copyOf()
         val contactCopy = contactIndices.copyOf()
         val anchorsCopy = buildingAnchors.copyOf()
+        val spansCopy = buildingSpans.toList()
         val budget = byteBudgetBytes.coerceAtLeast(0L).toULong()
         render.post {
             val current = engine
@@ -1553,19 +1576,28 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                     contactIndices = contactCopy,
                     byteBudgetBytes = budget,
                     buildingAnchors = anchorsCopy,
+                    buildingSpans = spansCopy,
+                    onError = onError,
                 )
             } else {
                 pendingBuildingTiles.remove(key)
-                current.upsertProceduralBuildingTile(
-                    key,
-                    tileLat,
-                    tileLng,
-                    vertsCopy.asList(),
-                    opaqueCopy.map(Int::toUInt),
-                    contactCopy.map(Int::toUInt),
-                    budget,
-                    anchorsCopy.asList(),
-                )
+                try {
+                    current.upsertProceduralBuildingTile(
+                        key,
+                        tileLat,
+                        tileLng,
+                        vertsCopy.asList(),
+                        opaqueCopy.map(Int::toUInt),
+                        contactCopy.map(Int::toUInt),
+                        budget,
+                        anchorsCopy.asList(),
+                        spansCopy,
+                    )
+                } catch (failure: MapEngineException) {
+                    val reason = failure.message ?: failure.toString()
+                    Log.e("ImmersiveMap", "upsertProceduralBuildingTile($key) failed: $reason", failure)
+                    onError?.let { callback -> post { callback(reason) } }
+                }
             }
         }
         requestFrame()

@@ -451,16 +451,19 @@ fn android_native_mountain_view_grounding_proof() {
     for tile in [tile_w, tile_e] {
         let (sw_lat, sw_lng) = tile_sw_lat_lng(tile);
         let (verts, opaque_idx, contact_idx, anchors) = build_procedural_buildings(tile, 10);
-        wrapper.upsert_procedural_building_tile(
-            format!("{}/{}/{}", tile.z, tile.x, tile.y),
-            sw_lat,
-            sw_lng,
-            verts,
-            opaque_idx,
-            contact_idx,
-            64 * 1024 * 1024,
-            anchors,
-        );
+        wrapper
+            .upsert_procedural_building_tile(
+                format!("{}/{}/{}", tile.z, tile.x, tile.y),
+                sw_lat,
+                sw_lng,
+                verts,
+                opaque_idx,
+                contact_idx,
+                64 * 1024 * 1024,
+                anchors,
+                vec![],
+            )
+            .expect("v2 procedural building tile upload");
     }
 
     // 2. Upload 10 relative-to-ground props through ImmersiveMapEngine FfiEndureInstance FFI.
@@ -838,16 +841,28 @@ fn android_native_nearest_hit_tap_picking_proof() {
     let r2 = push_b(&mut b_verts,  10.0,  10.0, 30.0, 0.0, 0.0, 1.0);
     let r3 = push_b(&mut b_verts, -10.0,  10.0, 30.0, 0.0, 0.0, 1.0);
     b_idx.extend_from_slice(&[r0, r1, r2, r0, r2, r3]);
-    wrapper.upsert_procedural_building_tile(
-        "fayette-bldg".to_owned(),
-        lat,
-        lng,
-        b_verts,
-        b_idx,
-        vec![],
-        64 * 1024 * 1024,
-        vec![],
-    );
+    wrapper
+        .upsert_procedural_building_tile(
+            "fayette-bldg".to_owned(),
+            lat,
+            lng,
+            b_verts,
+            b_idx,
+            vec![],
+            64 * 1024 * 1024,
+            vec![],
+            vec![FfiEndureKitBuildingPickSpan {
+                osm_id: 777_000_001,
+                seed: 0.777,
+                min_x: -10.0,
+                min_y: -10.0,
+                min_z: 0.0,
+                max_x: 10.0,
+                max_y: 10.0,
+                max_z: 30.0,
+            }],
+        )
+        .expect("v2 procedural building tile upload");
 
     // Register a 6m x 6m x 22m prop mesh.
     let prop_verts: Vec<f32> = vec![
@@ -998,16 +1013,19 @@ fn android_native_render_on_demand_lifecycle_and_10x_memory_proof() {
         let tile = T { z: 15, x: 5269, y: 12708 };
         let (sw_lat, sw_lng) = tile_sw_lat_lng(tile);
         let (verts, opaque_idx, contact_idx, anchors) = build_procedural_buildings(tile, 4);
-        wrapper.upsert_procedural_building_tile(
-            "15/5269/12708".to_owned(),
-            sw_lat,
-            sw_lng,
-            verts,
-            opaque_idx,
-            contact_idx,
-            64 * 1024 * 1024,
-            anchors,
-        );
+        wrapper
+            .upsert_procedural_building_tile(
+                "15/5269/12708".to_owned(),
+                sw_lat,
+                sw_lng,
+                verts,
+                opaque_idx,
+                contact_idx,
+                64 * 1024 * 1024,
+                anchors,
+                vec![],
+            )
+            .expect("v2 procedural building tile upload");
         wrapper.set_kit_palette_rgba("mv-pack".to_owned(), vec![180u8; 16 * 16 * 4], 16, 16);
         wrapper.register_kit_module(
             "mv-pack:roof".to_owned(),
@@ -1190,4 +1208,246 @@ fn android_native_render_on_demand_lifecycle_and_10x_memory_proof() {
         assert_eq!(after.texture_count, 0, "cycle {cycle}: leaked GPU textures");
     }
     println!();
+}
+
+/// (E) Android Native Task 6a & 6b Proof:
+/// - Rejects legacy v1 (12-float) procedural building buffers loudly via `MapEngineError::BuildingTile`
+///   (both non-multiple-of-14 lengths and adversarial `lcm(12, 14) = 84` float lengths with out-of-bounds indices).
+/// - Verifies non-zero `osmId` picking parity across ALL building sources via `ImmersiveMapEngine::pick`:
+///   procedural building (with spans), kit building (with spans), `bm_` archive model (geo-span fallback),
+///   ImmersiveMap (`osm_way_*`) archive model, `lmk_` landmark archive model, and `photo_` archive model.
+#[test]
+fn android_native_v1_rejection_and_osmid_parity_proof() {
+    use super::MapEngineError;
+
+    let tiles = TileSettings::new(None);
+    let mut settings = MapSettings::from_style_file(
+        &map_style_file::endure_style_bytes(EndureStylePreset::Dark),
+        "en",
+    )
+    .expect("Dark settings");
+    settings.tile_source = TileArchiveLocation::File(PathBuf::from("/nonexistent.pmtiles"));
+    settings.scene.trees.is_enabled = false;
+    let file_labels = settings.labels.clone();
+    let engine = pollster::block_on(MapEngine::offscreen(512, 512, &tiles, &settings))
+        .expect("offscreen MapEngine");
+    let wrapper = Arc::new(ImmersiveMapEngine {
+        drawing: Mutex::new(Drawing {
+            engine,
+            file_labels,
+            label_modifiers: LabelModifiers::default(),
+            tile_addresses_override: None,
+        }),
+    });
+
+    let tile15 = T { z: 15, x: 5269, y: 12708 };
+    let (sw_lat, sw_lng) = tile_sw_lat_lng(tile15);
+    let tile15_size_m = mercator_tile_size_meters(tile15);
+
+    // 1a. Legacy v1 12-float buffer (4 verts = 48 floats) must fail loudly with MapEngineError::BuildingTile.
+    let v1_4_err = wrapper
+        .upsert_procedural_building_tile(
+            "15/5269/12708".to_owned(),
+            sw_lat,
+            sw_lng,
+            vec![0.0f32; 4 * 12],
+            vec![0, 1, 2, 0, 2, 3],
+            vec![],
+            32 * 1024 * 1024,
+            vec![],
+            vec![],
+        )
+        .expect_err("legacy v1 12-float buffer must fail loudly");
+    match &v1_4_err {
+        MapEngineError::BuildingTile { reason } => {
+            assert!(
+                reason.contains("v1") && reason.contains("14"),
+                "unexpected v1 rejection message: {reason}"
+            );
+        }
+        other => panic!("expected MapEngineError::BuildingTile, got {other:?}"),
+    }
+
+    // 1b. Adversarial v1 12-float buffer (7 verts = 84 floats = lcm(12, 14), index 6 out of bounds for 6 v2 verts).
+    let v1_lcm_err = wrapper
+        .upsert_procedural_building_tile(
+            "15/5269/12708".to_owned(),
+            sw_lat,
+            sw_lng,
+            vec![0.0f32; 7 * 12],
+            vec![0, 1, 6],
+            vec![],
+            32 * 1024 * 1024,
+            vec![],
+            vec![],
+        )
+        .expect_err("adversarial lcm(12, 14) v1 buffer must fail loudly");
+    match &v1_lcm_err {
+        MapEngineError::BuildingTile { reason } => {
+            assert!(
+                reason.contains("out of bounds") && reason.contains("v1"),
+                "unexpected adversarial v1 rejection message: {reason}"
+            );
+        }
+        other => panic!("expected MapEngineError::BuildingTile, got {other:?}"),
+    }
+
+    // 2. Valid v2 14-float procedural building tile with 2 buildings:
+    //    - Procedural building #1 at (180, 240): picked directly -> osmId 601_000_001
+    //    - Procedural building #2 at (260, 240): covered by a slug `bm_mv_brick_depot` archive model
+    //      with empty replaced_buildings -> archive model resolves osmId 601_000_002 via geo-span fallback!
+    let pv = |x: f32, y: f32, z: f32, seed: f32, ord: f32| -> [f32; ENDURE_BUILDING_VERTEX_FLOATS] {
+        [x, y, z, 0.0, 0.0, 1.0, 0.5, 0.5, -1.0, 0.0, seed, 1.0, 4.0, ord]
+    };
+    let mut p_verts = Vec::new();
+    let mut p_idx = Vec::new();
+    let mut push_proc_roof = |cx: f32, cy: f32, h: f32, seed: f32, ord: f32| {
+        let base = (p_verts.len() / ENDURE_BUILDING_VERTEX_FLOATS) as u32;
+        p_verts.extend_from_slice(&pv(cx - 18.0, cy - 18.0, h, seed, ord));
+        p_verts.extend_from_slice(&pv(cx + 18.0, cy - 18.0, h, seed, ord));
+        p_verts.extend_from_slice(&pv(cx + 18.0, cy + 18.0, h, seed, ord));
+        p_verts.extend_from_slice(&pv(cx - 18.0, cy + 18.0, h, seed, ord));
+        p_idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+    push_proc_roof(180.0, 240.0, 18.0, 0.3131, 0.0);
+    push_proc_roof(260.0, 240.0, 14.0, 0.4242, 1.0);
+    let proc_spans = vec![
+        FfiEndureKitBuildingPickSpan {
+            osm_id: 601_000_001,
+            seed: 0.3131,
+            min_x: 162.0,
+            min_y: 222.0,
+            min_z: 0.0,
+            max_x: 198.0,
+            max_y: 258.0,
+            max_z: 18.0,
+        },
+        FfiEndureKitBuildingPickSpan {
+            osm_id: 601_000_002,
+            seed: 0.4242,
+            min_x: 242.0,
+            min_y: 222.0,
+            min_z: 0.0,
+            max_x: 278.0,
+            max_y: 258.0,
+            max_z: 14.0,
+        },
+    ];
+    wrapper
+        .upsert_procedural_building_tile(
+            "15/5269/12708".to_owned(),
+            sw_lat,
+            sw_lng,
+            p_verts,
+            p_idx,
+            vec![],
+            32 * 1024 * 1024,
+            vec![],
+            proc_spans,
+        )
+        .expect("valid v2 procedural building tile with spans uploads");
+
+    // 3. Kit building at (340, 240) -> osmId 602_000_001
+    wrapper.set_kit_palette_rgba("parity-pal".to_owned(), vec![180, 160, 140, 255], 1, 1);
+    let kit_v: Vec<f32> = vec![
+        -12.0, -12.0, 16.0, 0.0, 0.0, 1.0, 0.5, 0.5,
+         12.0, -12.0, 16.0, 0.0, 0.0, 1.0, 0.5, 0.5,
+         12.0,  12.0, 16.0, 0.0, 0.0, 1.0, 0.5, 0.5,
+        -12.0,  12.0, 16.0, 0.0, 0.0, 1.0, 0.5, 0.5,
+    ];
+    wrapper.register_kit_module("parity:kit".to_owned(), "parity-pal".to_owned(), kit_v, vec![0, 1, 2, 0, 2, 3], vec![]);
+    wrapper.upsert_kit_tile_instances(
+        "15/5269/12708".to_owned(),
+        sw_lat,
+        sw_lng,
+        vec![
+            1.0, 0.0, 0.0, 340.0,
+            0.0, 1.0, 0.0, 240.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.5353, 0.0, 0.0,
+        ],
+        r#"[{"moduleKey":"parity:kit","firstInstance":0,"instanceCount":1}]"#.to_owned(),
+        vec![FfiEndureKitBuildingPickSpan {
+            osm_id: 602_000_001,
+            seed: 0.5353,
+            min_x: 324.0,
+            min_y: 224.0,
+            min_z: 0.0,
+            max_x: 356.0,
+            max_y: 256.0,
+            max_z: 16.0,
+        }],
+    );
+
+    // 4. Archive models inside z14 tile 14/2634/6354 (tile 15/5269/12708 is the NE quadrant: tx, ty in [2048, 4096]):
+    //    - `bm_mv_brick_depot` (empty replaced_buildings, sits over procedural span #2 -> resolves 601_000_002)
+    //    - `osm_way_603000001` (ImmersiveMap model ID -> resolves 603_000_001)
+    //    - `lmk_mv_clocktower` (replaced_buildings Way 604_000_001 -> resolves 604_000_001 + landmark_slug)
+    //    - `photo_osm_way_605000001` (photo_ model ID -> resolves 605_000_001)
+    let (z14, x14, y14) = (14u32, 2634u32, 6354u32);
+    let tile14_size_m = mercator_tile_size_meters(T { z: 14, x: x14 as i32, y: y14 as i32 });
+    let units_per_m_14 = f64::from(ModelTileContents::TILE_EXTENT) / tile14_size_m;
+    let to_z14_xy = |east_m: f64, north_m: f64| -> (f32, f32) {
+        let tx = 2048.0 + (east_m / tile15_size_m) * 2048.0;
+        let ty = 2048.0 + (north_m / tile15_size_m) * 2048.0;
+        (tx as f32, ty as f32)
+    };
+    let make_box = |id: &'static str, cx_m: f64, cy_m: f64, h_m: f64, rb: Vec<ReplacedBuilding>| {
+        let (tx, ty) = to_z14_xy(cx_m, cy_m);
+        let half = (16.0 * units_per_m_14) as f32;
+        BoxModelSpec {
+            id,
+            min: [tx - half, ty - half, 0.0],
+            max: [tx + half, ty + half, (h_m * units_per_m_14) as f32],
+            altitude_meters: 0.0,
+            replaced_buildings: rb,
+        }
+    };
+    let archive_specs = [
+        make_box("bm_mv_brick_depot", 260.0, 240.0, 32.0, Vec::new()),
+        make_box("osm_way_603000001", 180.0, 340.0, 30.0, Vec::new()),
+        make_box(
+            "lmk_mv_clocktower",
+            260.0,
+            340.0,
+            40.0,
+            vec![ReplacedBuilding {
+                element: ModelTileElement::Way(604_000_001),
+                map_tile_zoom: 15,
+            }],
+        ),
+        make_box("photo_osm_way_605000001", 340.0, 340.0, 28.0, Vec::new()),
+    ];
+    let immt = build_multi_model_tile(z14, x14, y14, &archive_specs);
+    wrapper.engine().set_model_tile_use_astc(false);
+    wrapper
+        .engine()
+        .set_model_archive_memory("parity-models", make_model_archive(z14, x14, y14, &immt));
+
+    let (cam_lng, cam_lat) = tile_local_metres_to_lng_lat(tile15, 260.0, 290.0);
+    assert!(wrapper.set_camera_position(cam_lat, cam_lng, 16.0, 0.0, 0.0));
+    wait_for_relief_and_models(&wrapper, false, true);
+
+    let targets: [(&str, f64, f64, f64, u64, &str, &str); 6] = [
+        ("Procedural", 180.0, 240.0, 18.0, 601_000_001, "", ""),
+        ("Kit", 340.0, 240.0, 8.0, 602_000_001, "", ""),
+        ("bm_ (geo-span fallback)", 260.0, 240.0, 16.0, 601_000_002, "bm_mv_brick_depot", ""),
+        ("ImmersiveMap (osm_way_*)", 180.0, 340.0, 15.0, 603_000_001, "osm_way_603000001", ""),
+        ("lmk_ landmark", 260.0, 340.0, 20.0, 604_000_001, "lmk_mv_clocktower", "lmk_mv_clocktower"),
+        ("photo_ OSM", 340.0, 340.0, 14.0, 605_000_001, "photo_osm_way_605000001", ""),
+    ];
+
+    for (label, cx_m, cy_m, alt_m, expected_osm_id, expected_model_id, expected_slug) in targets {
+        let (lng, lat) = tile_local_metres_to_lng_lat(tile15, cx_m, cy_m);
+        let pt = wrapper
+            .project_coordinate_at_altitude(lng, lat, alt_m)
+            .unwrap_or_else(|| panic!("project {label}"));
+        let hit = wrapper
+            .pick(pt.x, pt.y)
+            .unwrap_or_else(|| panic!("pick {label} at ({:.1}, {:.1})", pt.x, pt.y));
+        assert_eq!(hit.kind, FfiEndurePickKind::ProceduralBuilding, "{label}");
+        assert_eq!(hit.id, expected_osm_id, "{label}: expected non-zero osm_id {expected_osm_id}, got {}", hit.id);
+        assert_eq!(hit.model_id, expected_model_id, "{label}");
+        assert_eq!(hit.landmark_slug, expected_slug, "{label}");
+    }
 }
