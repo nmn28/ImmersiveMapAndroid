@@ -1,0 +1,212 @@
+// Copyright (c) 2025-2026 Artem Bobkin.
+// SPDX-License-Identifier: MIT
+
+//! Where the map's tiles come from: each at an address of its own, as the
+//! hosted map's do, or all of them in one PMTiles archive (`archive`). A tile
+//! by its address is one request a CDN answers from its cache, with no
+//! directory read before it: the Swift engine's `TileURLClient`.
+
+use std::io::Read;
+
+use super::archive::{Archive, ArchiveError, http_agent, inflate, retry_after};
+
+/// What a host answered: its status and the body.
+pub struct Answer {
+    pub status: u16,
+    /// The answer's `Retry-After`, in seconds: how long a 429 asks to be left alone.
+    pub retry_after: Option<f64>,
+    /// The answer's `ETag`.
+    pub etag: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// What a request that names the copy the caller holds is answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Conditional {
+    /// The tile's bytes, inflated, and the ETag the host gave them.
+    Tile(Vec<u8>, Option<String>),
+    /// HTTP 304: the copy the caller holds is the host's.
+    NotModified,
+    /// The host has no such tile: HTTP 204, 404 or 410.
+    Missing,
+}
+
+/// Fetches a URL, with an `If-None-Match` of the ETag given.
+type Fetch = Box<dyn Fn(&str, Option<&str>) -> Result<Answer, ArchiveError> + Send + Sync>;
+
+/// Tiles by address: a URL with `{z}`, `{x}` and `{y}` in it. The data
+/// behind a template never changes: new data is a new template.
+pub struct TileAddresses {
+    template: String,
+    max_zoom: u8,
+    fetch: Fetch,
+}
+
+impl TileAddresses {
+    /// The tiles at `template` over HTTP, down to `max_zoom`, every request carrying `headers`.
+    pub fn new(template: impl Into<String>, max_zoom: u8, headers: Vec<(String, String)>) -> TileAddresses {
+        let agent = http_agent();
+        TileAddresses::with_fetch(template, max_zoom, move |url, if_none_match| {
+            let unreachable = |error: String| ArchiveError::Unreachable(error);
+            let mut request = headers.iter().fold(agent.get(url), |request, (name, value)| request.header(name, value));
+            if let Some(etag) = if_none_match {
+                request = request.header("If-None-Match", etag);
+            }
+            let mut response = request.config().http_status_as_error(false).build().call().map_err(|error| unreachable(error.to_string()))?;
+            let status = response.status().as_u16();
+            let retry_after = retry_after(response.headers());
+            let etag = response.headers().get("ETag").and_then(|value| value.to_str().ok()).map(str::to_owned);
+            let mut body = Vec::new();
+            response.body_mut().as_reader().read_to_end(&mut body).map_err(|error| unreachable(error.to_string()))?;
+            Ok(Answer { status, retry_after, etag, body })
+        })
+    }
+
+    /// The same with the answers from `fetch`, which a test gives.
+    pub fn with_fetch(template: impl Into<String>, max_zoom: u8, fetch: impl Fn(&str, Option<&str>) -> Result<Answer, ArchiveError> + Send + Sync + 'static) -> TileAddresses {
+        TileAddresses { template: template.into(), max_zoom, fetch: Box::new(fetch) }
+    }
+
+    /// The address of a tile.
+    pub fn url(&self, z: u8, x: u32, y: u32) -> String {
+        self.template.replace("{z}", &z.to_string()).replace("{x}", &x.to_string()).replace("{y}", &y.to_string())
+    }
+
+    /// A tile's MVT bytes, inflated, `None` where the host has no tile.
+    pub fn tile(&self, z: u8, x: u32, y: u32) -> Result<Option<Vec<u8>>, ArchiveError> {
+        if z > self.max_zoom {
+            return Ok(None);
+        }
+        match self.conditional_tile(z, x, y, None)? {
+            Conditional::Tile(bytes, _) => Ok(Some(bytes)),
+            Conditional::Missing => Ok(None),
+            // Not asked for: a host that answers so has no tile to give.
+            Conditional::NotModified => Err(ArchiveError::Refused { status: 304, retry_after: None, what: format!("{} answered 304", self.url(z, x, y)) }),
+        }
+    }
+
+    /// A tile's bytes, inflated, with the ETag the host gave them, or word
+    /// that the copy of ETag `etag` the caller holds is still the host's
+    /// (`If-None-Match`, HTTP 304). The zoom is not checked.
+    pub fn conditional_tile(&self, z: u8, x: u32, y: u32, etag: Option<&str>) -> Result<Conditional, ArchiveError> {
+        let url = self.url(z, x, y);
+        let answer = (self.fetch)(&url, etag)?;
+        match answer.status {
+            200 => inflate(answer.body).map(|bytes| Conditional::Tile(bytes, answer.etag)),
+            304 if etag.is_some() => Ok(Conditional::NotModified),
+            204 | 404 | 410 => Ok(Conditional::Missing),
+            status => Err(ArchiveError::Refused { status, retry_after: answer.retry_after, what: format!("{url} answered {status}") }),
+        }
+    }
+}
+
+/// The map's tiles, wherever they come from.
+pub enum TileSource {
+    Archive(Box<Archive>),
+    Addresses(TileAddresses),
+}
+
+impl TileSource {
+    /// What tells the source apart from another, the disk cache's namespace.
+    pub fn identity(&self) -> String {
+        match self {
+            TileSource::Archive(archive) => archive.identity(),
+            TileSource::Addresses(addresses) => addresses.template.clone(),
+        }
+    }
+
+    /// The archive's upload, once its header is read, and nothing for tiles
+    /// by address, which are always the same.
+    pub fn version(&self) -> String {
+        match self {
+            TileSource::Archive(archive) => archive.version(),
+            TileSource::Addresses(_) => String::new(),
+        }
+    }
+
+    /// The deepest zoom there is: an archive's once its header is read.
+    pub fn max_zoom(&self) -> Option<u8> {
+        match self {
+            TileSource::Archive(archive) => archive.max_zoom(),
+            TileSource::Addresses(addresses) => Some(addresses.max_zoom),
+        }
+    }
+
+    /// A tile's MVT bytes, inflated, `None` for a tile the source does not have.
+    pub fn tile(&self, z: u8, x: u32, y: u32) -> Result<Option<Vec<u8>>, ArchiveError> {
+        match self {
+            TileSource::Archive(archive) => archive.tile(z, x, y),
+            TileSource::Addresses(addresses) => addresses.tile(z, x, y),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    const TEMPLATE: &str = "https://tiles.example.com/20260922/{z}/{x}/{y}.mvt";
+
+    fn answering(status: u16, body: &[u8]) -> TileAddresses {
+        let body = body.to_vec();
+        TileAddresses::with_fetch(TEMPLATE, 15, move |_, _| Ok(Answer { status, retry_after: None, etag: None, body: body.clone() }))
+    }
+
+    #[test]
+    fn a_tile_is_one_request_at_its_address() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let addresses = TileAddresses::with_fetch(TEMPLATE, 15, move |url, _| {
+            log.lock().expect("not poisoned").push(url.to_owned());
+            Ok(Answer { status: 200, retry_after: None, etag: None, body: vec![1, 2, 3] })
+        });
+        assert_eq!(addresses.tile(14, 9904, 5121), Ok(Some(vec![1, 2, 3])));
+        assert_eq!(addresses.tile(16, 0, 0), Ok(None), "deeper than there are tiles: not asked for");
+        assert_eq!(*asked.lock().expect("not poisoned"), ["https://tiles.example.com/20260922/14/9904/5121.mvt"]);
+    }
+
+    #[test]
+    fn a_gzipped_tile_is_inflated() {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"a tile").expect("in memory");
+        let gzipped = encoder.finish().expect("in memory");
+        assert_eq!(answering(200, &gzipped).tile(0, 0, 0), Ok(Some(b"a tile".to_vec())));
+    }
+
+    #[test]
+    fn a_host_without_the_tile_has_none_and_one_in_trouble_is_asked_again() {
+        for status in [204, 404, 410] {
+            assert_eq!(answering(status, b"").tile(0, 0, 0), Ok(None), "{status}");
+        }
+        for status in [403, 429, 500, 503] {
+            assert!(matches!(answering(status, b"").tile(0, 0, 0), Err(ArchiveError::Refused { status: refused, .. }) if refused == status), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_tile_comes_with_its_etag_and_a_copy_asked_with_one_is_answered_304() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let addresses = TileAddresses::with_fetch(TEMPLATE, 15, move |_, etag| {
+            log.lock().expect("not poisoned").push(etag.map(str::to_owned));
+            Ok(match etag {
+                Some("\"t1\"") => Answer { status: 304, retry_after: None, etag: Some("\"t1\"".to_owned()), body: Vec::new() },
+                _ => Answer { status: 200, retry_after: None, etag: Some("\"t1\"".to_owned()), body: vec![1] },
+            })
+        });
+        assert_eq!(addresses.conditional_tile(14, 1, 2, None), Ok(Conditional::Tile(vec![1], Some("\"t1\"".to_owned()))));
+        assert_eq!(addresses.conditional_tile(14, 1, 2, Some("\"t1\"")), Ok(Conditional::NotModified));
+        assert_eq!(*asked.lock().expect("not poisoned"), [None, Some("\"t1\"".to_owned())]);
+    }
+
+    #[test]
+    fn the_source_knows_its_depth_before_any_request() {
+        let source = TileSource::Addresses(TileAddresses::with_fetch(TEMPLATE, 15, |_, _| panic!("nothing to ask for")));
+        assert_eq!(source.max_zoom(), Some(15));
+        assert_eq!(source.identity(), TEMPLATE);
+        assert_eq!(source.version(), "");
+    }
+}

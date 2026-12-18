@@ -6,6 +6,29 @@ package io.github.artembobkin.immersivemap
 import android.content.Context
 import android.util.Log
 import java.io.IOException
+import org.json.JSONObject
+
+/**
+ * Where the overview's tiles come from ([ImmersiveMapSettings.overviewTiles],
+ * the Swift `ImmersiveMapOverviewSource`).
+ */
+sealed class ImmersiveMapOverviewSource {
+    /** The engine's own archive, which the library ships. */
+    data object BuiltIn : ImmersiveMapOverviewSource()
+
+    /**
+     * A PMTiles archive of the app's, in the layers of the engine's own
+     * (`biomes`, `lakes`, `roads`): a file by its path or a `file:` URL,
+     * or one on a server that answers range requests. The engine's credit
+     * is for its own archive, so this one's is the app's to state.
+     */
+    data class Archive(val url: String) : ImmersiveMapOverviewSource()
+
+    internal fun json(): String = when (this) {
+        BuiltIn -> JSONObject().put("kind", "builtIn")
+        is Archive -> JSONObject().put("kind", "url").put("url", url)
+    }.toString()
+}
 
 /**
  * The overview of the globe the library ships: the biomes, lakes and roads

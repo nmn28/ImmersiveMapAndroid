@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! The ImmersiveMap engine for Android: the binding the Kotlin library
-//! calls. The engine itself is the core's native renderer, `map-render`
-//! (ImmersiveMapCore), tested there on the host and on a device.
+//! calls. The engine itself is the renderer beside it (`renderer/`), tested
+//! there on the host and on a device.
 //!
 //! UniFFI generates the Kotlin side from this crate's exports
 //! (`ImmersiveMapEngine`, in `android`). One call it cannot make is
@@ -11,4 +11,5 @@
 
 uniffi::setup_scaffolding!();
 
+#[cfg(target_os = "android")]
 mod android;

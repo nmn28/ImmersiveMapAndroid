@@ -6,6 +6,7 @@ plugins {
 // The ABIs the engine is built for: 64-bit devices, and the emulator of an Intel machine.
 val engineAbis = listOf("arm64-v8a", "x86_64")
 val engineDirectory = rootProject.layout.projectDirectory.dir("engine")
+val rendererDirectory = rootProject.layout.projectDirectory.dir("renderer")
 val engineLibraries = layout.buildDirectory.dir("engine/jniLibs")
 val engineBinding = layout.buildDirectory.dir("generated/uniffi/kotlin")
 val engineAssets = layout.buildDirectory.dir("generated/engine/assets")
@@ -21,8 +22,8 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        // Android 8.0+: Vulkan 1.1 preferred with OpenGL ES 3.1+ fallback.
-        minSdk = 26
+        // Android 10: Vulkan 1.1 on every 64-bit device.
+        minSdk = 29
         ndk {
             abiFilters += engineAbis
         }
@@ -55,6 +56,8 @@ val buildEngine = tasks.register<Exec>("buildEngine") {
     inputs.dir(engineDirectory.dir("src"))
     inputs.file(engineDirectory.file("Cargo.toml"))
     inputs.file(engineDirectory.file("Cargo.lock"))
+    inputs.dir(rendererDirectory.dir("src"))
+    inputs.file(rendererDirectory.file("Cargo.toml"))
     outputs.dir(engineLibraries)
     environment("PATH", cargoPath)
     val ndkDirectory = androidComponents.sdkComponents.ndkDirectory
@@ -63,7 +66,7 @@ val buildEngine = tasks.register<Exec>("buildEngine") {
     }
     commandLine(
         listOf("cargo", "ndk") + engineAbis.flatMap { listOf("-t", it) } +
-            listOf("--platform", "26", "-o", engineLibraries.get().asFile.path, "build", "--release"),
+            listOf("--platform", "29", "-o", engineLibraries.get().asFile.path, "build", "--release"),
     )
 }
 

@@ -1,87 +1,90 @@
 # ImmersiveMap Android
 
-[![License](https://img.shields.io/github/license/artembobkin/ImmersiveMapAndroid?style=flat-square)](LICENSE)
+[![CI](https://github.com/artembobkin/ImmersiveMapAndroid/actions/workflows/ci.yml/badge.svg)](https://github.com/artembobkin/ImmersiveMapAndroid/actions/workflows/ci.yml) [![License](https://img.shields.io/github/license/artembobkin/ImmersiveMapAndroid?style=flat-square)](LICENSE)
 
-ImmersiveMap Android is the Android port of [ImmersiveMap](https://github.com/artembobkin/ImmersiveMap), the Swift and Metal map engine for Apple platforms. The engine is Rust, drawing with [wgpu](https://wgpu.rs) over Vulkan, and the library an app adds is Kotlin with a Jetpack Compose entry.
+ImmersiveMap Android is a **Vulkan map** rendering engine for **Android apps**, with a Jetpack Compose entry and a Rust core. It is the Android version of [ImmersiveMap](https://github.com/artembobkin/ImmersiveMap), the Swift and Metal engine for Apple platforms.
 
-It shares its engine code with [ImmersiveMap Web](https://github.com/artembobkin/ImmersiveMapWeb) through [ImmersiveMapCore](https://github.com/artembobkin/ImmersiveMapCore): the camera, the presentation, the tile coverage, the tile parse and the style are the same Rust on both.
+<!-- The same views as the Swift engine's README, shot on a Pixel by scripts/readme-screenshots.sh. -->
+<p align="center">
+  <img src="Assets/readme-globe-europe.avif" width="100%" alt="The globe over Europe: biomes, the road network and the atmosphere">
+</p>
+<p align="center">
+  <img src="Assets/readme-matterhorn.avif" width="49%" alt="The Matterhorn's summit on the terrain relief, with the hillshade and the mountain shadows">
+  <img src="Assets/readme-zermatt-valley.avif" width="49%" alt="The valley of Zermatt from above, the relief under the land cover and the mountain air">
+</p>
+<p align="center">
+  <img src="Assets/readme-manhattan.avif" width="49%" alt="Lower Manhattan with extruded buildings, shadows and street names">
+  <img src="Assets/readme-rome.avif" width="49%" alt="The Roman Forum from a tilted camera, with the points of interest">
+</p>
+<p align="center">
+  <img src="Assets/readme-moscow-city.avif" width="49%" alt="The towers of Moscow City over the Third Ring Road">
+  <img src="Assets/readme-kremlin.avif" width="49%" alt="The Kremlin wall and the Saviour Tower from the model archive">
+</p>
+<p align="center">
+  <img src="Assets/readme-bolshoi.avif" width="49%" alt="The Bolshoi Theatre at street level, a 3D model standing in for the building">
+  <img src="Assets/readme-paris-region.avif" width="49%" alt="Paris and its suburbs on the relief, with the route shields">
+</p>
+<p align="center">
+  <img src="Assets/readme-san-francisco.avif" width="49%" alt="San Francisco's hills on the relief, toward the bay">
+  <img src="Assets/readme-san-francisco-downtown.avif" width="49%" alt="Downtown San Francisco from above, with the points of interest">
+</p>
+<p align="center">
+  <img src="Assets/readme-berlin-night.avif" width="49%" alt="Berlin Mitte in the dark palette">
+  <img src="Assets/readme-avatars-shibuya.avif" width="49%" alt="Pins over Shibuya, making room for each other">
+</p>
+<p align="center">
+  <img src="Assets/readme-scene-models-paris.avif" width="49%" alt="A 3D scene model by the Eiffel Tower">
+  <img src="Assets/readme-avatars-globe.avif" width="49%" alt="Pins on the globe">
+</p>
 
-## State
+## Features
 
-This is the start of the port. What works:
+Built-in Protomaps vector tiles, your own tiles by address or from a PMTiles archive, a globe that unrolls into a flat map, terrain relief, map styling and colors, your own data as layers (GeoJSON zones, lines and points), Compose annotations, pins that make room for each other, a tile grid your users pick XYZ tiles on, 3D scene models (glTF, GLB and OBJ), 3D building models from a PMTiles model archive, tour video export, the whole look and every setting of the map in one style file.
 
-- The flat map: the hosted tiles, each read at an address of its own and kept in a cache on disk, parsed on loader threads and drawn with ImmersiveMap Web's own shaders: the ground, the lines and the roads.
-- The globe at low zoom, lit by the sun, with its polar caps, unrolling into the plane between zoom 6 and 7.
-- The overview of the globe: the biomes, lakes and roads ImmersiveMapCore ships (`map-assets`), laid into the tiles of zooms 0 to 7, as on the web and iOS (`ImmersiveMapOverview`). Its credit, "Biomes © RESOLVE, CC BY 4.0", shows beside the tiles' below zoom 8.
-- The names and the POIs over the map: place and country names, the POIs with their icons, the route numbers on their plates and, on the plane, the street names along their streets, kept apart by the shared collision solve and faded in and out, on the plane, the globe and through the unroll. The names of the seas, the lakes and the oceans lie on the water itself and grow with the map. Their fonts and icons are ImmersiveMapCore's (`map-assets`).
-- Day and night: the built-in style's two palettes (`ImmersiveMapState.setNight`). The map stays on screen while it changes palette.
-- The labels on or off (`ImmersiveMapState.setLabelsEnabled`), and their language (`setLabelLanguage`, a code such as `"ru"`): the device's language by default, as the npm package's `labels.isEnabled` and `labels.language`. The built-in font has Latin and Cyrillic letters only, so in a language written in another alphabet (Japanese, Chinese, Arabic, Greek) the names fall back to English. The map stays on screen while its tiles are made again.
-- The buildings on the plane, from zoom 14: they rise out of the ground as their tiles arrive, in the day's or the night's colours.
-- The trees of the woods and the parks among them, from zoom 14, drawn with a lighter model below zoom 16.5, rising with their tiles in the day's or the night's colours. The tree model is ImmersiveMapCore's (`map-assets`).
-- The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
-- Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
+## Documentation
 
-What is not there yet: the far rings' raster ground, the relief, shadows, everything else the other ports draw.
+The guides are on the website: **[immersivemap.dev/documentation](https://immersivemap.dev/documentation/)**.
 
-It runs on a Lenovo TB373FU (Mali-G615, Android 16).
+## Map Data
 
-## Layout
+The map draws OpenStreetMap data. Out of the box it works online: the map loads the tiles in view from a hosted copy of the whole planet, each tile at an address of its own that Cloudflare's cache keeps. I host it as a public source for this library, so that you can see the map right away. You are free to host the tiles yourself, wherever you like: by address, or as a single [PMTiles](https://docs.protomaps.com/pmtiles/) file with no tile server, on any storage that serves HTTP range requests (R2, S3, a CDN, your own server). The 3D building models come from a PMTiles archive of their own, and the globe's biomes ship inside the library.
 
-- The renderer is ImmersiveMapCore's `map-render`, a git dependency pinned to a commit in `engine/Cargo.toml`: the tiles, the frame and the drawing, free of the platform and tested there, on the host and on a device.
-- `engine/`: the binding, a Rust crate built as the library the app loads. `src/android.rs` exports `ImmersiveMapEngine` through [UniFFI](https://mozilla.github.io/uniffi-rs/), and one hand-written JNI call that UniFFI cannot make: the native window of a `Surface`.
-- `immersivemap/`: the Android library. Its build compiles the engine with cargo-ndk, generates the Kotlin binding with UniFFI (`engine/uniffi.toml`), writes the core's assets into the library's (`engine/engine-assets.rs`: the overview archive, the label images and the tree model, from the pinned core), and writes the open source notices from Cargo's list of the crates the engine links and their licence files (`notices-header.txt` opens them). `ImmersiveMapView` owns the `Surface`, the render thread and the gestures, and `ImmersiveMap` is its Compose entry.
-- `app/`: the app the work in progress is run in.
-
-## Building
-
-Needed once:
-
-- A JDK 17 or newer, and the Android SDK with platform 37.2 and NDK 28.2.13676358 (`sdkmanager "platforms;android-37.2" "ndk;28.2.13676358"`). Point `ANDROID_HOME` at the SDK or write `sdk.dir` in `local.properties`.
-- Rust with the Android targets and cargo-ndk:
-
-```sh
-rustup target add aarch64-linux-android x86_64-linux-android
-cargo install cargo-ndk
-```
-
-Then:
-
-```sh
-./gradlew :app:assembleDebug      # the engine for arm64-v8a and x86_64, the library and the app
-./gradlew :app:installDebug       # onto a connected device or a running emulator
-```
-
-Android Studio opens the project as it is.
-
-## Testing
-
-The renderer's tests are ImmersiveMapCore's: they draw frames to a texture on the host's GPU, build every shader into pipelines, drive the gestures, and run on a device too (`scripts/test-android.sh` there). Here:
-
-```sh
-cd engine
-cargo clippy --all-targets --features bindgen,assets -- -D warnings
-cargo ndk -t arm64-v8a clippy -- -D warnings      # the binding, with ANDROID_NDK_HOME set
-cd ..
-./gradlew :app:assembleDebug                      # the engine, the Kotlin binding, the library and the app
-```
-
-Then run the app on a device and use the map.
-
-## Using it
+## Quick Start
 
 ```kotlin
-val map = rememberImmersiveMapState()
-ImmersiveMap(Modifier.fillMaxSize(), map)
-// Latitude and longitude in degrees, the bearing and the pitch in radians.
-map.setCameraPosition(40.7128, -74.0060, zoom = 14.0, bearing = 0.4, pitch = 1.0)
+@Composable
+fun MapScreen() {
+    ImmersiveMap(ImmersiveMapStyleFile.day, Modifier.fillMaxSize())
+}
 ```
 
-The overview of the globe is on by default, its credit shown up to zoom 8: `ImmersiveMap(Modifier.fillMaxSize(), map, overview = ImmersiveMapOverview(isEnabled = true, creditMaximumZoom = 8.0))`. The archive adds 5.5 MB to the app, once whatever its ABIs.
+## Installation
 
-The library's open source notices (the map's data, the Java and Kotlin dependencies, and every Rust crate of the engine with its licence) are `ImmersiveMapNotices.text(context)`, for an app's licences screen. The demo app shows them under Notices.
+The library is not on Maven yet. Add the `immersivemap` module of this repository to your Gradle build.
 
-Android 10 (API 29) and newer, 64-bit devices.
+## Requirements
+
+- Android 10 (API 29) or newer
+- A 64-bit device with Vulkan
+
+## Attribution
+
+The default map is built from open data, and three of its sources ask to be credited:
+
+1. **OpenStreetMap**: the built-in vector tiles are OpenStreetMap data under ODbL, so "© OpenStreetMap" is required.
+2. **RESOLVE Ecoregions 2017**: the biomes the engine paints under the land of the globe are under CC BY 4.0, so "Biomes © RESOLVE" is required while they are on screen.
+3. **Mapterhorn**: the terrain the ground relief rises by is Mapterhorn's open elevation data, so "© Mapterhorn" is required while the relief is on screen.
+
+The map's badge shows these credits on its own. The engine is MIT licensed, and its "Powered by ImmersiveMap" credit is not required.
+
+## Contributing
+
+ImmersiveMap is made and maintained by Artem Bobkin, as a single-maintainer project. Pull requests are accepted.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+ImmersiveMap Android is © Artem Bobkin, available under the MIT license. See [LICENSE](LICENSE).
+
+## Support
+
+Feel free to open an [issue](https://github.com/artembobkin/ImmersiveMapAndroid/issues/new) with a question, a bug or an idea. I am happy to help.

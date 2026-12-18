@@ -1,12 +1,12 @@
 # Every push to main and every pull request is built, the app kept as an
-# artifact of the run. A tag v* is built the same way and then published as a
+# artifact of the run. A version tag (0.15.0) is built the same way and then published as a
 # GitHub release with the demo app and the library.
 name: CI
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
   workflow_dispatch:
 
@@ -31,12 +31,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
 
       - name: Android platform and NDK
         shell: bash
@@ -51,14 +51,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: engine
+          workspaces: |
+            engine
+            renderer
 
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-ndk@4.1.2
 
       # Checks the Gradle wrapper's jar too.
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
 
       - name: Clippy, the build's tools
         working-directory: engine
@@ -66,7 +68,12 @@ jobs:
 
       - name: Clippy, the binding
         working-directory: engine
-        run: cargo ndk -t arm64-v8a --platform 26 clippy --locked -- -D warnings
+        run: cargo ndk -t arm64-v8a --platform 29 clippy --locked -- -D warnings
+
+      # The window's half of the renderer is built for Android alone.
+      - name: Clippy, the renderer for Android
+        working-directory: renderer
+        run: cargo ndk -t arm64-v8a --platform 29 clippy --locked -- -D warnings
 
       # The app is the debug build, signed with the runner's own debug key:
       # it installs, but not over a copy from another run. The engine inside
@@ -81,22 +88,72 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk dist/ImmersiveMapDemo-debug.apk
           cp immersivemap/build/outputs/aar/immersivemap-release.aar dist/immersivemap.aar
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: immersivemap-android
           path: dist
           if-no-files-found: error
           retention-days: 14
 
+  # The renderer draws its frames with Mesa's Vulkan on the CPU, every call
+  # checked by the validation layer. That Vulkan has the clip distances the
+  # globe's shaders use where they can, which a Mali and a Mac do not. The
+  # tiles of the tests are not in a repository, so the tests that draw them
+  # skip themselves here: the globe, the sky and every pipeline are drawn.
+  renderer:
+    name: The renderer's tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Vulkan on the CPU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: renderer
+
+      - name: Clippy
+        working-directory: renderer
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # A test that finds no GPU passes without drawing, which here is a failure.
+      - name: Tests
+        working-directory: renderer
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -- --nocapture 2>&1 | tee tests.log
+          ! grep "no GPU" tests.log
+
+      # The same frames with the world drawn in samples (`msaa`).
+      - name: Tests, smooth edges
+        working-directory: renderer
+        shell: bash
+        env:
+          SMOOTH: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked --test frames -- --nocapture 2>&1 | tee smooth.log
+          ! grep "no GPU" smooth.log
+
   release:
     name: Release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, renderer]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: immersivemap-android
           path: dist
