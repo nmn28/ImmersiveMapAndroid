@@ -12,6 +12,7 @@
 
 pub mod camera_follow;
 pub mod camera_motion;
+pub mod endure;
 pub mod engine;
 pub mod frame;
 pub mod fxaa;
@@ -50,5 +51,6 @@ pub use map_camera::flight::{FlightAltitude, FlightRoute};
 pub use labels::prepare::LabelBaseSettings;
 pub use settings::{AttributionPosition, AttributionSettings, AttributionSize, GestureSettings, LabelGlyphs, MapSettings, ModelArchiveSettings, RenderLoopSettings, SettingsError, TileLoadingSettings};
 pub use scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit};
+pub use endure::{EndureBuildingStats, EndureEnvironmentConfig, EndureKitBuildingPickSpan, EndurePickKind, EndurePickResult, EndureWorldSubsystem};
 pub use model_tiles::ModelTileStats;
 pub use scene::{AtmosphereSettings, ExtrusionSettings, FogSettings, GroundFogSettings, SceneLightSettings, SceneSettings, SpaceSettings, StarfieldSettings, TreeSettings};

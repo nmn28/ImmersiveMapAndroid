@@ -1794,6 +1794,104 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         if (translationY != 0.0) command { it.tiltByDrag(translationY, now) }
     }
 
+    // ---- Endure Run 1 APIs ----
+
+    fun setModelArchiveUrl(url: String?) {
+        command { it.setModelArchive(url) }
+    }
+
+    fun setLandmarkArchiveUrl(url: String?) {
+        command { it.setLandmarkArchive(url) }
+    }
+
+    fun setHiddenBuildingIds(ids: List<Long>) {
+        val unsigned = ids.map { it.toULong() }
+        command { it.setHiddenBuildingIds(unsigned) }
+    }
+
+    fun setEndureEnvironment(environment: EndureEnvironment) {
+        val ffi = environment.toFfi()
+        command { it.setEndureEnvironment(ffi) }
+    }
+
+    fun setProceduralBuildingTextures(
+        paletteRgba: ByteArray,
+        palW: Int,
+        palH: Int,
+        facadeRgba: ByteArray,
+        facW: Int,
+        facH: Int,
+    ) {
+        command {
+            it.setProceduralBuildingTextures(
+                paletteRgba,
+                palW.toUInt(),
+                palH.toUInt(),
+                facadeRgba,
+                facW.toUInt(),
+                facH.toUInt(),
+            )
+        }
+    }
+
+    fun upsertProceduralBuildingTile(
+        key: String,
+        tileLat: Double,
+        tileLng: Double,
+        vertices: FloatArray,
+        opaqueIndices: IntArray,
+        contactIndices: IntArray,
+        byteBudgetBytes: Long = 32L * 1024L * 1024L,
+        buildingAnchors: FloatArray = FloatArray(0),
+        buildingSpans: List<EndureBuildingPickSpan> = emptyList(),
+    ) {
+        val verts = vertices.toList()
+        val opaque = opaqueIndices.map { it.toUInt() }
+        val contact = contactIndices.map { it.toUInt() }
+        val anchors = buildingAnchors.toList()
+        val spans = buildingSpans.map { it.toFfi() }
+        command {
+            it.upsertProceduralBuildingTile(
+                key,
+                tileLat,
+                tileLng,
+                verts,
+                opaque,
+                contact,
+                byteBudgetBytes.toULong(),
+                anchors,
+                spans,
+            )
+        }
+    }
+
+    fun removeProceduralBuildingTile(key: String) {
+        command { it.removeProceduralBuildingTile(key) }
+    }
+
+    fun upsertKitPickSpans(
+        key: String,
+        tileLat: Double,
+        tileLng: Double,
+        buildingSpans: List<EndureBuildingPickSpan>,
+    ) {
+        val spans = buildingSpans.map { it.toFfi() }
+        command { it.upsertKitPickSpans(key, tileLat, tileLng, spans) }
+    }
+
+    fun removeKitPickSpans(key: String) {
+        command { it.removeKitPickSpans(key) }
+    }
+
+    /** Nearest-hit ray pick at device pixel coordinates `(screenX, screenY)`. */
+    suspend fun pickEndure(screenX: Float, screenY: Float): EndurePickResult? = suspendCancellableCoroutine { continuation ->
+        val asked = render.isRunning && render.post {
+            val hit = engine?.pick(screenX, screenY)?.toPublic()
+            continuation.resume(hit)
+        }
+        if (!asked) continuation.resume(null)
+    }
+
     private companion object {
         /** The drag zones' sizes, in points, as the Swift engine has them. */
         const val PITCH_ZONE_WIDTH = 88.0

@@ -167,6 +167,60 @@ pub fn wanted_tiles(visible: impl Iterator<Item = VisibleTile>, zoom: i32, base_
     }
 }
 
+/// Coarsest-LOD (`z14`) horizon tiles around `(center_lat_deg, center_lon_deg)`
+/// guaranteeing at least `min_distance_meters` of cardinal ground reach for
+/// archive landmarks (`lmk_*`), ordered nearest-first and excluding any tile
+/// whose ground is already covered by `near_wanted`.
+pub fn landmark_horizon_tiles(center_lat_deg: f64, center_lon_deg: f64, world_wrap: i32, near_wanted: &[WantedTile], min_distance_meters: f64) -> Vec<WantedTile> {
+    if !min_distance_meters.is_finite() || min_distance_meters <= 0.0 || !center_lat_deg.is_finite() || !center_lon_deg.is_finite() {
+        return Vec::new();
+    }
+    let z = Detail::Low.tile_zoom();
+    let side = 1i64 << z;
+    let meters_per_tile = (40_075_016.686 * center_lat_deg.to_radians().cos().max(0.15)) / (1u32 << z) as f64;
+    let tile_radius = ((min_distance_meters / meters_per_tile) + 0.5).ceil().clamp(1.0, 5.0) as i64;
+    let [mx, my] = map_geo::projection::world_mercator(center_lat_deg.to_radians(), center_lon_deg.to_radians());
+    let n = side as f64;
+    let cx = (mx * n).floor().clamp(0.0, n - 1.0) as i64;
+    let cy = (my * n).floor().clamp(0.0, n - 1.0) as i64;
+
+    let span = (2 * tile_radius + 1) as usize;
+    let mut offsets = Vec::with_capacity(span * span);
+    for dy in -tile_radius..=tile_radius {
+        for dx in -tile_radius..=tile_radius {
+            offsets.push((dx, dy));
+        }
+    }
+    offsets.sort_unstable_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy.abs() + dx.abs(), dy, dx));
+
+    let mut horizon = Vec::with_capacity(offsets.len());
+    let mut seen = HashSet::with_capacity(offsets.len());
+    for (dx, dy) in offsets {
+        let y = cy + dy;
+        if y < 0 || y >= side {
+            continue;
+        }
+        let mut x = cx + dx;
+        let mut wrap = world_wrap;
+        while x < 0 {
+            x += side;
+            wrap -= 1;
+        }
+        while x >= side {
+            x -= side;
+            wrap += 1;
+        }
+        let candidate = WantedTile { tile: Tile { z, x: x as i32, y: y as i32 }, wrap };
+        if near_wanted.iter().any(|near| near.wrap == candidate.wrap && near.tile.shares_ground_with(candidate.tile)) {
+            continue;
+        }
+        if seen.insert(candidate) {
+            horizon.push(candidate);
+        }
+    }
+    horizon
+}
+
 /// What the store says of a wanted tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TileState {

@@ -347,9 +347,9 @@ impl SceneModelsSubsystem {
         self.pending_meshes = missing.len();
         self.hit_frame = (view.camera.projection_view, view.camera.eye, [f64::from(context.draw_width), f64::from(context.draw_height)]);
         let mut casters = self.casters.lock().expect("the models' casters");
-        for window in 0..2 {
+        for (window, content) in contents.iter_mut().enumerate() {
             casters.casts[window] = !self.caster_items[window].is_empty();
-            casters.contents[window] = std::mem::take(&mut contents[window]).finish();
+            casters.contents[window] = std::mem::take(content).finish();
         }
     }
 

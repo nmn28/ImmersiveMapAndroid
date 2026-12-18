@@ -1,0 +1,1062 @@
+// Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
+// SPDX-License-Identifier: MIT
+
+//! Endure Run 1 Vulkan rendering subsystem (`EndureWorldSubsystem`):
+//! procedural buildings (`endure/endure-buildings.wgsl` compiled via `naga` from Core `map-shaders`),
+//! sRGB palette v4 + straight-alpha linear-mipmapped facade atlas v2, GPU relief grounding,
+//! contact-shadow AO + opaque + shadow-caster passes, LRU byte budget eviction, basemap
+//! suppression, and nearest-hit ray picking across procedural buildings, kit spans,
+//! archive/landmark models, and terrain.
+
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use ash::vk;
+use map_camera::SurfaceMode;
+use map_frame::planner::T;
+use map_geo::FlatRenderState;
+use map_geo::matrix::{self, Mat4};
+use map_geo::projection::{latitude_from_normalized_world_y, world_units_per_meter};
+
+use crate::frame::{FrameContext, RenderSubsystem};
+use crate::model_tiles::ModelTilesSubsystem;
+use crate::render_layer::RenderLayer;
+use crate::scene_models::math::Volume;
+use crate::tiles::buildings::{STANDING_DEPTH, STANDING_STENCIL};
+use crate::tiles::hidden_buildings::{ArchiveModelFootprint, SharedReplacedBuildings};
+use crate::tiles::pipelines::stencil;
+use crate::tiles::subsystem::SharedCasters;
+use crate::vulkan::image::LevelTexels;
+use crate::vulkan::passes::{FramePass, Subpass};
+use crate::vulkan::pipeline::{Blend, Color, Cull, DepthTest, VertexBuffer};
+use crate::vulkan::shader::Shader;
+use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, PipelineDescription, Resource, Sampler, VulkanError};
+
+use super::geometry::{
+    compute_vertex_aabb, flat_world_to_geo, is_prop_suppressed_by_model_footprints, mercator_tile_size_meters,
+    parse_endure_tile_key, tile_local_model_matrix, transform_dir, transform_point,
+    validate_procedural_building_buffer,
+};
+use super::picking::{
+    lookup_span_osm_id_in_tile, ray_aabb_intersect, raycast_building_tile_local_with_lifts_and_ordinal,
+    resolve_procedural_span_osm_id, unproject_screen_ray,
+};
+use super::types::{
+    ENDURE_BUILDING_CAMERA_BYTES, ENDURE_BUILDING_RELIEF_UNIFORM_BYTES, ENDURE_BUILDING_TILE_BYTES,
+    ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE, ENDURE_ENVIRONMENT_UNIFORM_BYTES,
+    EndureBuildingStats, EndureEnvironmentConfig, EndureKitBuildingPickSpan, EndurePickKind,
+    EndurePickResult, KIT_MAX_DRAW_DISTANCE_METRES, KIT_MINIMUM_ZOOM,
+};
+
+const BUILDINGS_SHADER: &str = "endure/endure-buildings.wgsl";
+
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let x = f32::from(v) / 255.0;
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let x = v.clamp(0.0, 1.0);
+    let s = if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Generates a full straight-alpha mipmap chain in linear RGB + straight alpha so
+/// `alpha == 0` wall RGB is never premultiplied or darkened during downsampling.
+fn build_straight_alpha_srgb_mips(rgba: &[u8], width: u32, height: u32) -> Vec<(u32, u32, Vec<u8>)> {
+    let w0 = width.max(1);
+    let h0 = height.max(1);
+    let expected = (w0 as usize) * (h0 as usize) * 4;
+    let level0 = if rgba.len() >= expected { rgba[..expected].to_vec() } else { vec![255u8; expected] };
+    let mut levels = vec![(w0, h0, level0)];
+    let (mut cur_w, mut cur_h) = (w0, h0);
+    while cur_w > 1 || cur_h > 1 {
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let prev = &levels.last().expect("at least level 0").2;
+        let mut next = vec![0u8; (next_w as usize) * (next_h as usize) * 4];
+        for y in 0..next_h {
+            let sy0 = (y * 2).min(cur_h - 1);
+            let sy1 = (y * 2 + 1).min(cur_h - 1);
+            for x in 0..next_w {
+                let sx0 = (x * 2).min(cur_w - 1);
+                let sx1 = (x * 2 + 1).min(cur_w - 1);
+                let coords = [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)];
+                let (mut r_sum, mut g_sum, mut b_sum, mut a_sum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for (sx, sy) in coords {
+                    let idx = ((sy * cur_w + sx) as usize) * 4;
+                    r_sum += srgb_u8_to_linear(prev[idx]);
+                    g_sum += srgb_u8_to_linear(prev[idx + 1]);
+                    b_sum += srgb_u8_to_linear(prev[idx + 2]);
+                    a_sum += f32::from(prev[idx + 3]);
+                }
+                let dst = ((y * next_w + x) as usize) * 4;
+                next[dst] = linear_to_srgb_u8(r_sum * 0.25);
+                next[dst + 1] = linear_to_srgb_u8(g_sum * 0.25);
+                next[dst + 2] = linear_to_srgb_u8(b_sum * 0.25);
+                next[dst + 3] = (a_sum * 0.25).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        levels.push((next_w, next_h, next));
+        cur_w = next_w;
+        cur_h = next_h;
+    }
+    levels
+}
+
+fn upload_srgb_texture_no_mips(device: &Arc<Device>, name: &str, rgba: &[u8], width: u32, height: u32) -> Result<(Image, u64), VulkanError> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let expected = (w as usize) * (h as usize) * 4;
+    let fallback;
+    let data = if rgba.len() >= expected {
+        &rgba[..expected]
+    } else {
+        fallback = vec![255u8; expected];
+        &fallback
+    };
+    let image = Image::sampled(device, name, vk::Format::R8G8B8A8_SRGB, w, h, Some(data))?;
+    Ok((image, expected as u64))
+}
+
+fn upload_srgb_mipmapped_texture(device: &Arc<Device>, name: &str, rgba: &[u8], width: u32, height: u32) -> Result<(Image, u64), VulkanError> {
+    let mips = build_straight_alpha_srgb_mips(rgba, width, height);
+    let (w0, h0) = (mips[0].0, mips[0].1);
+    let mut packed = Vec::new();
+    let mut levels = Vec::with_capacity(mips.len());
+    for (level, (mw, mh, data)) in mips.iter().enumerate() {
+        levels.push(LevelTexels { level: level as u32, layer: 0, offset: packed.len() as u64, size: [*mw, *mh] });
+        packed.extend_from_slice(data);
+    }
+    let total = packed.len() as u64;
+    let image = Image::sampled_levels(device, name, vk::Format::R8G8B8A8_SRGB, (w0, h0), None, &packed, &levels)?;
+    Ok((image, total))
+}
+
+fn f32_slice_as_bytes(slice: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slice.len() * 4);
+    for &v in slice {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn u32_slice_as_bytes(slice: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slice.len() * 4);
+    for &v in slice {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn pack_building_camera(pv: &[f32; 16], eye: [f64; 3], meters_per_unit: f32, light_pv: &[f64; 16]) -> [u8; ENDURE_BUILDING_CAMERA_BYTES as usize] {
+    let mut out = [0u8; ENDURE_BUILDING_CAMERA_BYTES as usize];
+    let mut floats = [0.0f32; 36];
+    floats[0..16].copy_from_slice(pv);
+    floats[16..20].copy_from_slice(&[eye[0] as f32, eye[1] as f32, eye[2] as f32, meters_per_unit]);
+    for (dst, &src) in floats[20..36].iter_mut().zip(light_pv.iter()) {
+        *dst = src as f32;
+    }
+    for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
+        *chunk = v.to_le_bytes();
+    }
+    out
+}
+
+fn pack_building_tile(model: &Mat4, origin_and_scale: [f32; 4]) -> [u8; ENDURE_BUILDING_TILE_BYTES as usize] {
+    let mut out = [0u8; ENDURE_BUILDING_TILE_BYTES as usize];
+    let mut floats = [0.0f32; 20];
+    for (dst, &src) in floats[0..16].iter_mut().zip(model.iter()) {
+        *dst = src as f32;
+    }
+    floats[16..20].copy_from_slice(&origin_and_scale);
+    for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
+        *chunk = v.to_le_bytes();
+    }
+    out
+}
+
+fn pack_relief_lift_uniform(frame: [f32; 4], displacement_subrect: [f32; 4]) -> [u8; ENDURE_BUILDING_RELIEF_UNIFORM_BYTES as usize] {
+    let mut out = [0u8; ENDURE_BUILDING_RELIEF_UNIFORM_BYTES as usize];
+    let floats = [frame[0], frame[1], frame[2], frame[3], displacement_subrect[0], displacement_subrect[1], displacement_subrect[2], displacement_subrect[3]];
+    for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
+        *chunk = v.to_le_bytes();
+    }
+    out
+}
+
+struct BuildingPipelines {
+    opaque: Pipeline,
+    contact: Pipeline,
+    caster: Pipeline,
+}
+
+impl BuildingPipelines {
+    fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, camera_layout: &GroupLayout, tile_layout: &GroupLayout, relief_layout: &GroupLayout) -> Result<Self, VulkanError> {
+        let source = map_shaders::module(BUILDINGS_SHADER).expect("map-shaders has endure/endure-buildings.wgsl");
+        let shader = Shader::new("endure buildings", &source)?;
+        let vertex = VertexBuffer {
+            stride: ENDURE_BUILDING_VERTEX_STRIDE,
+            is_per_instance: false,
+            attributes: &[
+                (0, vk::Format::R32G32B32_SFLOAT, 0),
+                (1, vk::Format::R32G32B32_SFLOAT, 12),
+                (2, vk::Format::R32G32_SFLOAT, 24),
+                (3, vk::Format::R32G32_SFLOAT, 32),
+                (4, vk::Format::R32G32B32A32_SFLOAT, 40),
+            ],
+        };
+        let shadow_vertex = VertexBuffer {
+            stride: ENDURE_BUILDING_VERTEX_STRIDE,
+            is_per_instance: false,
+            attributes: &[(0, vk::Format::R32G32B32_SFLOAT, 0), (4, vk::Format::R32G32B32A32_SFLOAT, 40)],
+        };
+        let groups = &[camera_layout, tile_layout, relief_layout];
+        let opaque_desc = PipelineDescription {
+            name: "endure buildings opaque",
+            shader: &shader,
+            constants: &[],
+            vertex: "vs_main",
+            fragment: "fs_main",
+            groups,
+            buffers: &[vertex],
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            // Match WebGPU (`cullMode: "none"`), Core (`cull_mode: None`), and Swift Metal (`setCullMode(.none)`).
+            cull: Cull::None,
+            depth: STANDING_DEPTH,
+            stencil: Some(STANDING_STENCIL),
+            color: Color::Replaced,
+            subpass: Subpass::World,
+        };
+        let contact_desc = PipelineDescription {
+            name: "endure buildings contact",
+            vertex: "vs_contact",
+            fragment: "fs_contact",
+            cull: Cull::None,
+            depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: false, bias: -2 },
+            stencil: None,
+            color: Color::Blended(Blend::OVER),
+            ..opaque_desc
+        };
+        let mut world = Pipeline::all(device, pass, &[opaque_desc, contact_desc])?.into_iter();
+        let caster = Pipeline::new(
+            device,
+            caster_pass,
+            &PipelineDescription {
+                name: "endure buildings caster",
+                vertex: "vs_shadow",
+                fragment: "",
+                buffers: &[shadow_vertex],
+                cull: Cull::None,
+                depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true, bias: 0 },
+                stencil: None,
+                color: Color::Kept,
+                ..opaque_desc
+            },
+        )?;
+        Ok(Self { opaque: world.next().expect("opaque"), contact: world.next().expect("contact"), caster })
+    }
+}
+
+struct ProceduralBuildingTile {
+    tile_lat: f64,
+    tile_lng: f64,
+    parsed_tile: Option<T>,
+    vertex_buffer: Buffer,
+    opaque_index_buffer: Option<Buffer>,
+    opaque_index_count: u32,
+    contact_index_buffer: Option<Buffer>,
+    contact_index_count: u32,
+    tile_uniform: Buffer,
+    tile_group: Group,
+    relief_uniform: Buffer,
+    lifts_buffer: Buffer,
+    relief_group: Group,
+    relief_signature: u64,
+    byte_size: u64,
+    last_used: u64,
+    local_aabb: Option<([f32; 3], [f32; 3])>,
+    /// Flat `[centroidEastM, centroidNorthM, minEastM, minNorthM, maxEastM, maxNorthM]` per building.
+    building_anchors: Vec<f32>,
+    /// Per-building `[upperLiftM, baseLiftM]` sampled from `GroundHeights` for lifted CPU ray picking.
+    cached_lifts: Vec<[f32; 2]>,
+    cached_lift_min_m: f32,
+    cached_lift_max_m: f32,
+    /// Per-building pick spans (`osm_id`, `seed`, local AABB).
+    building_spans: Vec<EndureKitBuildingPickSpan>,
+    /// Retained CPU geometry for exact Möller–Trumbore triangle ray picking.
+    cpu_vertices: Vec<f32>,
+    cpu_opaque_indices: Vec<u32>,
+}
+
+struct KitPickTile {
+    tile_lat: f64,
+    tile_lng: f64,
+    parsed_tile: Option<T>,
+    building_spans: Vec<EndureKitBuildingPickSpan>,
+    cached_span_lifts_m: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+struct LastPickCamera {
+    cpu_projection_view: Mat4,
+    eye: [f64; 3],
+    flat: FlatRenderState,
+    world_units_per_meter: f64,
+    planning_zoom: f64,
+    relief_active: bool,
+    relief_datum_metres: f64,
+    relief_rise_per_metre: f64,
+}
+
+/// Android Vulkan Endure Run 1 subsystem: procedural buildings + picking + suppression hooks.
+pub struct EndureWorldSubsystem {
+    device: Arc<Device>,
+    pipelines: BuildingPipelines,
+    camera_layout: GroupLayout,
+    tile_layout: GroupLayout,
+    relief_layout: GroupLayout,
+    camera_world_buffer: Buffer,
+    camera_near_buffer: Buffer,
+    camera_far_buffer: Buffer,
+    env_buffer: Buffer,
+    palette_image: Image,
+    facade_image: Image,
+    palette_sampler: Sampler,
+    facade_sampler: Sampler,
+    relief_sampler: Sampler,
+    dummy_relief_image: Image,
+    camera_world_group: Group,
+    camera_near_group: Group,
+    camera_far_group: Group,
+    env: EndureEnvironmentConfig,
+    building_tiles: HashMap<String, ProceduralBuildingTile>,
+    kit_pick_tiles: HashMap<String, KitPickTile>,
+    lru_clock: u64,
+    drawn_keys: Vec<String>,
+    caster_keys: [Vec<String>; 2],
+    casters: SharedCasters,
+    replaced: SharedReplacedBuildings,
+    last_camera: Option<LastPickCamera>,
+    stats: EndureBuildingStats,
+}
+
+impl EndureWorldSubsystem {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, casters: SharedCasters, replaced: SharedReplacedBuildings) -> Result<Self, VulkanError> {
+        let camera_layout = GroupLayout::new(device, "endure building camera", &[Binding::Uniform, Binding::Uniform, Binding::Image, Binding::Image, Binding::Sampler, Binding::Sampler])?;
+        let tile_layout = GroupLayout::new(device, "endure building tile", &[Binding::Uniform])?;
+        let relief_layout = GroupLayout::new(device, "endure building relief", &[Binding::Storage, Binding::Uniform, Binding::Image, Binding::Sampler])?;
+        let pipelines = BuildingPipelines::new(device, pass, caster_pass, &camera_layout, &tile_layout, &relief_layout)?;
+
+        let camera_world_buffer = Buffer::per_frame(device, "endure camera world", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_BUILDING_CAMERA_BYTES)?;
+        let camera_near_buffer = Buffer::per_frame(device, "endure camera near", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_BUILDING_CAMERA_BYTES)?;
+        let camera_far_buffer = Buffer::per_frame(device, "endure camera far", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_BUILDING_CAMERA_BYTES)?;
+        let env_buffer = Buffer::per_frame(device, "endure env", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_ENVIRONMENT_UNIFORM_BYTES)?;
+
+        let white = [255u8, 255, 255, 255];
+        let (palette_image, _) = upload_srgb_texture_no_mips(device, "endure default palette", &white, 1, 1)?;
+        let (facade_image, _) = upload_srgb_mipmapped_texture(device, "endure default facade", &white, 1, 1)?;
+        let dummy_relief_image = Image::sampled(device, "endure dummy relief", vk::Format::R32_SFLOAT, 1, 1, Some(&0.0f32.to_le_bytes()))?;
+
+        let palette_sampler = Sampler::nearest(device)?;
+        let facade_sampler = Sampler::of_levels(device, 4)?;
+        let relief_sampler = Sampler::linear(device)?;
+
+        let make_cam_group = |cam_buf: &Buffer, name: &str| -> Result<Group, VulkanError> {
+            Group::new(
+                &camera_layout,
+                name,
+                &[
+                    Resource::Buffer(cam_buf),
+                    Resource::Buffer(&env_buffer),
+                    Resource::Image(&palette_image),
+                    Resource::Image(&facade_image),
+                    Resource::Sampler(&palette_sampler),
+                    Resource::Sampler(&facade_sampler),
+                ],
+            )
+        };
+        let camera_world_group = make_cam_group(&camera_world_buffer, "endure cam world")?;
+        let camera_near_group = make_cam_group(&camera_near_buffer, "endure cam near")?;
+        let camera_far_group = make_cam_group(&camera_far_buffer, "endure cam far")?;
+
+        Ok(Self {
+            device: device.clone(),
+            pipelines,
+            camera_layout,
+            tile_layout,
+            relief_layout,
+            camera_world_buffer,
+            camera_near_buffer,
+            camera_far_buffer,
+            env_buffer,
+            palette_image,
+            facade_image,
+            palette_sampler,
+            facade_sampler,
+            relief_sampler,
+            dummy_relief_image,
+            camera_world_group,
+            camera_near_group,
+            camera_far_group,
+            env: EndureEnvironmentConfig::default(),
+            building_tiles: HashMap::new(),
+            kit_pick_tiles: HashMap::new(),
+            lru_clock: 0,
+            drawn_keys: Vec::new(),
+            caster_keys: [Vec::new(), Vec::new()],
+            casters,
+            replaced,
+            last_camera: None,
+            stats: EndureBuildingStats::default(),
+        })
+    }
+
+    /// Updates lighting, atmosphere, night/dusk, snow/wetness, highlightSeed, and fog state.
+    pub fn set_environment(&mut self, config: EndureEnvironmentConfig) {
+        self.env = config;
+    }
+
+    pub fn environment(&self) -> EndureEnvironmentConfig {
+        self.env
+    }
+
+    /// Uploads procedural building palette v4 texture (sRGB, Nearest + ClampToEdge) and
+    /// facade atlas v2 texture (sRGB, straight-alpha linear mipmap chain, Linear + MipmapLinear).
+    pub fn set_procedural_building_textures(&mut self, palette_rgba: &[u8], pal_w: u32, pal_h: u32, facade_rgba: &[u8], fac_w: u32, fac_h: u32) -> Result<(), VulkanError> {
+        let (palette_image, _) = upload_srgb_texture_no_mips(&self.device, "endure palette v4", palette_rgba, pal_w, pal_h)?;
+        let (facade_image, _) = upload_srgb_mipmapped_texture(&self.device, "endure facade atlas v2", facade_rgba, fac_w, fac_h)?;
+        self.palette_image = palette_image;
+        self.facade_image = facade_image;
+        let rebuild = |cam_buf: &Buffer, name: &str| -> Result<Group, VulkanError> {
+            Group::new(
+                &self.camera_layout,
+                name,
+                &[
+                    Resource::Buffer(cam_buf),
+                    Resource::Buffer(&self.env_buffer),
+                    Resource::Image(&self.palette_image),
+                    Resource::Image(&self.facade_image),
+                    Resource::Sampler(&self.palette_sampler),
+                    Resource::Sampler(&self.facade_sampler),
+                ],
+            )
+        };
+        self.camera_world_group = rebuild(&self.camera_world_buffer, "endure cam world")?;
+        self.camera_near_group = rebuild(&self.camera_near_buffer, "endure cam near")?;
+        self.camera_far_group = rebuild(&self.camera_far_buffer, "endure cam far")?;
+        Ok(())
+    }
+
+    /// Fallible procedural building tile upload enforcing the strict v2 14-float (56-byte) vertex
+    /// layout, updating LRU eviction and basemap building suppression atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_upsert_procedural_building_tile_with_spans(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+        building_anchors: &[f32],
+        building_spans: Vec<EndureKitBuildingPickSpan>,
+        byte_budget_bytes: usize,
+    ) -> Result<(), String> {
+        self.lru_clock += 1;
+        if vertices.is_empty() || (opaque_indices.is_empty() && contact_indices.is_empty()) {
+            if !vertices.is_empty() {
+                validate_procedural_building_buffer(vertices, opaque_indices, contact_indices)?;
+            }
+            self.building_tiles.remove(&key);
+            self.sync_procedural_covered_tiles();
+            return Ok(());
+        }
+        validate_procedural_building_buffer(vertices, opaque_indices, contact_indices)?;
+
+        let v_bytes = f32_slice_as_bytes(vertices);
+        let vertex_buffer = Buffer::with_contents(&self.device, "endure building vb", vk::BufferUsageFlags::VERTEX_BUFFER, &v_bytes).map_err(|e| e.to_string())?;
+        let opaque_index_buffer = if !opaque_indices.is_empty() {
+            Some(Buffer::with_contents(&self.device, "endure building opaque ib", vk::BufferUsageFlags::INDEX_BUFFER, &u32_slice_as_bytes(opaque_indices)).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let contact_index_buffer = if !contact_indices.is_empty() {
+            Some(Buffer::with_contents(&self.device, "endure building contact ib", vk::BufferUsageFlags::INDEX_BUFFER, &u32_slice_as_bytes(contact_indices)).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let tile_uniform = Buffer::per_frame(&self.device, "endure building tile ubo", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_BUILDING_TILE_BYTES).map_err(|e| e.to_string())?;
+        let tile_group = Group::new(&self.tile_layout, "endure building tile", &[Resource::Buffer(&tile_uniform)]).map_err(|e| e.to_string())?;
+
+        let relief_uniform = Buffer::per_frame(&self.device, "endure building relief ubo", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_BUILDING_RELIEF_UNIFORM_BYTES).map_err(|e| e.to_string())?;
+        let dummy_lifts = [0.0f32; 2];
+        let lifts_buffer = Buffer::with_contents(&self.device, "endure building lifts", vk::BufferUsageFlags::STORAGE_BUFFER, &f32_slice_as_bytes(&dummy_lifts)).map_err(|e| e.to_string())?;
+        let relief_group = Group::new(
+            &self.relief_layout,
+            "endure building relief",
+            &[
+                Resource::Buffer(&lifts_buffer),
+                Resource::Buffer(&relief_uniform),
+                Resource::Image(&self.dummy_relief_image),
+                Resource::Sampler(&self.relief_sampler),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let byte_size = v_bytes.len() as u64
+            + (opaque_indices.len() * 4) as u64
+            + (contact_indices.len() * 4) as u64
+            + ENDURE_BUILDING_TILE_BYTES
+            + ENDURE_BUILDING_RELIEF_UNIFORM_BYTES;
+        let local_aabb = compute_vertex_aabb(vertices, ENDURE_BUILDING_VERTEX_FLOATS);
+        let anchor_len = (building_anchors.len() / 6) * 6;
+        let parsed_tile = parse_endure_tile_key(&key);
+
+        self.building_tiles.insert(
+            key.clone(),
+            ProceduralBuildingTile {
+                tile_lat,
+                tile_lng,
+                parsed_tile,
+                vertex_buffer,
+                opaque_index_buffer,
+                opaque_index_count: opaque_indices.len() as u32,
+                contact_index_buffer,
+                contact_index_count: contact_indices.len() as u32,
+                tile_uniform,
+                tile_group,
+                relief_uniform,
+                lifts_buffer,
+                relief_group,
+                relief_signature: u64::MAX,
+                byte_size,
+                last_used: self.lru_clock,
+                local_aabb,
+                building_anchors: building_anchors[..anchor_len].to_vec(),
+                cached_lifts: Vec::new(),
+                cached_lift_min_m: 0.0,
+                cached_lift_max_m: 0.0,
+                building_spans,
+                cpu_vertices: vertices.to_vec(),
+                cpu_opaque_indices: opaque_indices.to_vec(),
+            },
+        );
+        self.evict_lru(&key, byte_budget_bytes as u64);
+        self.sync_procedural_covered_tiles();
+        Ok(())
+    }
+
+    pub fn remove_procedural_building_tile(&mut self, key: &str) {
+        if self.building_tiles.remove(key).is_some() {
+            self.sync_procedural_covered_tiles();
+        }
+    }
+
+    /// Registers or replaces per-building kit pick spans for a tile (so kit buildings return
+    /// exact non-zero `osm_id`s in Run 1 picking alongside procedural and archive models).
+    pub fn upsert_kit_pick_spans(&mut self, key: String, tile_lat: f64, tile_lng: f64, spans: Vec<EndureKitBuildingPickSpan>) {
+        if spans.is_empty() {
+            self.kit_pick_tiles.remove(&key);
+            return;
+        }
+        let parsed_tile = parse_endure_tile_key(&key);
+        let cached_span_lifts_m = vec![0.0; spans.len()];
+        self.kit_pick_tiles.insert(key, KitPickTile { tile_lat, tile_lng, parsed_tile, building_spans: spans, cached_span_lifts_m });
+    }
+
+    pub fn remove_kit_pick_spans(&mut self, key: &str) {
+        self.kit_pick_tiles.remove(key);
+    }
+
+    pub fn stats(&self) -> EndureBuildingStats {
+        self.stats
+    }
+
+    /// Footprint suppression helper exposed for Run 1/Run 2 Endure instanced props.
+    pub fn is_prop_suppressed(&self, lng_deg: f64, lat_deg: f64, elev_m: f32, is_landmark: bool) -> bool {
+        let rb = self.replaced.lock().expect("the replaced buildings");
+        is_prop_suppressed_by_model_footprints(lng_deg, lat_deg, elev_m, is_landmark, &rb.model_footprints)
+    }
+
+    /// Current archive model footprints snapshot (from `ModelTilesSubsystem`).
+    pub fn active_model_footprints(&self) -> Vec<ArchiveModelFootprint> {
+        self.replaced.lock().expect("the replaced buildings").model_footprints.clone()
+    }
+
+    fn evict_lru(&mut self, protected_key: &str, budget: u64) {
+        if budget == 0 {
+            return;
+        }
+        let mut total: u64 = self.building_tiles.values().map(|t| t.byte_size).sum();
+        while total > budget && self.building_tiles.len() > 1 {
+            let victim = self
+                .building_tiles
+                .iter()
+                .filter(|(k, _)| k.as_str() != protected_key)
+                .min_by_key(|(_, t)| t.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else { break };
+            if let Some(removed) = self.building_tiles.remove(&victim) {
+                total = total.saturating_sub(removed.byte_size);
+            }
+        }
+    }
+
+    fn sync_procedural_covered_tiles(&self) {
+        let covered: BTreeSet<(i32, i32, i32)> = self.building_tiles.values().filter_map(|t| t.parsed_tile.map(|pt| (pt.z, pt.x, pt.y))).collect();
+        self.replaced.lock().expect("the replaced buildings").set_procedural_covered_tiles(covered);
+    }
+
+    fn lookup_span_osm_id_at_geo(&self, lng: f64, lat: f64) -> Option<u64> {
+        for kt in self.kit_pick_tiles.values() {
+            if let Some(id) = lookup_span_osm_id_in_tile(kt.tile_lat, kt.tile_lng, &kt.building_spans, lng, lat) {
+                return Some(id);
+            }
+        }
+        for bt in self.building_tiles.values() {
+            if let Some(id) = lookup_span_osm_id_in_tile(bt.tile_lat, bt.tile_lng, &bt.building_spans, lng, lat) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Nearest-hit ray picking across `{kit building spans, archive/landmark models, procedural buildings}` -> `Terrain`.
+    pub fn pick_with_models(&self, screen_x: f32, screen_y: f32, viewport_w: u32, viewport_h: u32, model_tiles: Option<&ModelTilesSubsystem>) -> Option<EndurePickResult> {
+        let cam = self.last_camera?;
+        let (ray_origin, ray_dir) = unproject_screen_ray(screen_x, screen_y, viewport_w, viewport_h, &cam.cpu_projection_view, cam.eye)?;
+        let meters_per_unit = 1.0 / cam.world_units_per_meter.max(1e-12);
+
+        let mut best_solid: Option<(f64, EndurePickResult)> = None;
+        let mut consider_solid = |t_world: f64, res: EndurePickResult| {
+            if t_world > 0.0 && best_solid.as_ref().is_none_or(|(bt, _)| t_world < *bt) {
+                best_solid = Some((t_world, res));
+            }
+        };
+
+        // 1a. Kit building spans (respecting KIT_MINIMUM_ZOOM 14.5 & KIT_MAX_DRAW_DISTANCE_METRES 600 m).
+        if cam.planning_zoom >= KIT_MINIMUM_ZOOM {
+            for (tile_key, tile) in &self.kit_pick_tiles {
+                if tile.building_spans.is_empty() {
+                    continue;
+                }
+                let (model, origin, tile_u) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat);
+                let Some(inv_model) = matrix::inverted(&model) else { continue };
+                let local_orig = transform_point(&inv_model, ray_origin);
+                let local_dir = transform_dir(&inv_model, ray_dir);
+                let has_lifts = cam.relief_active && tile.cached_span_lifts_m.len() == tile.building_spans.len() && tile_u > 1e-12;
+                let lift_to_local_z = if has_lifts { cam.relief_rise_per_metre / tile_u } else { 0.0 };
+                for (idx, span) in tile.building_spans.iter().enumerate() {
+                    let lift_m = if has_lifts { tile.cached_span_lifts_m[idx] } else { 0.0 };
+                    let lift_world_z = if has_lifts { (f64::from(lift_m) - cam.relief_datum_metres) * cam.relief_rise_per_metre } else { 0.0 };
+                    let dz_local = if has_lifts { (f64::from(lift_m) - cam.relief_datum_metres) * lift_to_local_z } else { 0.0 };
+                    let cx = 0.5 * f64::from(span.min_x + span.max_x);
+                    let cy = 0.5 * f64::from(span.min_y + span.max_y);
+                    let base_w = [origin[0] + cx * tile_u, origin[1] + cy * tile_u, lift_world_z];
+                    let dx = (base_w[0] - cam.eye[0]) * meters_per_unit;
+                    let dy = (base_w[1] - cam.eye[1]) * meters_per_unit;
+                    let dz = (base_w[2] - cam.eye[2]) * meters_per_unit;
+                    if (dx * dx + dy * dy + dz * dz).sqrt() as f32 > KIT_MAX_DRAW_DISTANCE_METRES {
+                        continue;
+                    }
+                    let aabb_min = [f64::from(span.min_x.min(span.max_x)), f64::from(span.min_y.min(span.max_y)), f64::from(span.min_z.min(span.max_z)) + dz_local];
+                    let aabb_max = [f64::from(span.min_x.max(span.max_x)), f64::from(span.min_y.max(span.max_y)), f64::from(span.min_z.max(span.max_z)) + dz_local];
+                    if let Some(t) = ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max) {
+                        let hit_world = [ray_origin[0] + ray_dir[0] * t, ray_origin[1] + ray_dir[1] * t, ray_origin[2] + ray_dir[2] * t];
+                        let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
+                        let hit_local_z = local_orig[2] + local_dir[2] * t;
+                        let hit_elev_m = if has_lifts { (f64::from(lift_m) + (hit_local_z - dz_local)) as f32 } else { hit_local_z as f32 };
+                        let resolved_id = if span.osm_id > 0 {
+                            span.osm_id
+                        } else if span.seed > 0.0 {
+                            self.building_tiles
+                                .get(tile_key)
+                                .and_then(|pt| pt.building_spans.iter().find(|s| s.osm_id > 0 && (s.seed - span.seed).abs() < 0.001).map(|s| s.osm_id))
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        consider_solid(
+                            t,
+                            EndurePickResult {
+                                kind: EndurePickKind::ProceduralBuilding,
+                                id: resolved_id,
+                                seed: span.seed,
+                                tile_key: tile_key.clone(),
+                                lng,
+                                lat,
+                                elev_m: hit_elev_m,
+                                distance_m: (t * meters_per_unit) as f32,
+                                model_id: String::new(),
+                                landmark_slug: String::new(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 1b. Baked model-archive & landmark models (`ModelTilesSubsystem`).
+        if let Some(models) = model_tiles
+            && let Some(hit) = models.pick_models(ray_origin, ray_dir, meters_per_unit)
+        {
+            let resolved_id = if hit.osm_id > 0 { hit.osm_id } else { self.lookup_span_osm_id_at_geo(hit.lng, hit.lat).unwrap_or(0) };
+            consider_solid(
+                hit.t_world,
+                EndurePickResult {
+                    kind: EndurePickKind::ProceduralBuilding,
+                    id: resolved_id,
+                    seed: 0.0,
+                    tile_key: hit.tile_key,
+                    lng: hit.lng,
+                    lat: hit.lat,
+                    elev_m: hit.elev_m,
+                    distance_m: hit.distance_m,
+                    model_id: hit.model_id,
+                    landmark_slug: hit.landmark_slug,
+                },
+            );
+        }
+
+        // 1c. Procedural building tiles (AABB reject + exact triangle raycast with relief lifts).
+        for (tile_key, tile) in &self.building_tiles {
+            let Some((lmin, lmax)) = tile.local_aabb else { continue };
+            let (model, _, tile_u) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat);
+            let Some(inv_model) = matrix::inverted(&model) else { continue };
+            let local_orig = transform_point(&inv_model, ray_origin);
+            let local_dir = transform_dir(&inv_model, ray_dir);
+            let lift_to_local_z = if cam.relief_active && !tile.cached_lifts.is_empty() && tile_u > 1e-12 { cam.relief_rise_per_metre / tile_u } else { 0.0 };
+            let min_dz = if lift_to_local_z > 0.0 { (f64::from(tile.cached_lift_min_m) - cam.relief_datum_metres) * lift_to_local_z } else { 0.0 };
+            let max_dz = if lift_to_local_z > 0.0 { (f64::from(tile.cached_lift_max_m) - cam.relief_datum_metres) * lift_to_local_z } else { 0.0 };
+            let aabb_min = [f64::from(lmin[0]), f64::from(lmin[1]), f64::from(lmin[2]) + min_dz];
+            let aabb_max = [f64::from(lmax[0]), f64::from(lmax[1]), f64::from(lmax[2]) + max_dz];
+            if ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max).is_none() {
+                continue;
+            }
+            if let Some((t, seed, hit_elev_m, ordinal, hit_local_xy)) = raycast_building_tile_local_with_lifts_and_ordinal(local_orig, local_dir, &tile.cpu_vertices, &tile.cpu_opaque_indices, &tile.cached_lifts, cam.relief_datum_metres, lift_to_local_z) {
+                let hit_world = [ray_origin[0] + ray_dir[0] * t, ray_origin[1] + ray_dir[1] * t, ray_origin[2] + ray_dir[2] * t];
+                let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
+                let resolved_osm_id = resolve_procedural_span_osm_id(&tile.building_spans, ordinal, seed, hit_local_xy)
+                    .or_else(|| self.kit_pick_tiles.get(tile_key).and_then(|kt| resolve_procedural_span_osm_id(&kt.building_spans, ordinal, seed, hit_local_xy)))
+                    .unwrap_or(0);
+                consider_solid(
+                    t,
+                    EndurePickResult {
+                        kind: EndurePickKind::ProceduralBuilding,
+                        id: resolved_osm_id,
+                        seed,
+                        tile_key: tile_key.clone(),
+                        lng,
+                        lat,
+                        elev_m: hit_elev_m,
+                        distance_m: (t * meters_per_unit) as f32,
+                        model_id: String::new(),
+                        landmark_slug: String::new(),
+                    },
+                );
+            }
+        }
+        if let Some((_, res)) = best_solid {
+            return Some(res);
+        }
+
+        // 2. Flat ground plane (z = 0) fallback.
+        if ray_dir[2] < -1e-6 {
+            let t = -ray_origin[2] / ray_dir[2];
+            if t > 0.0 && t.is_finite() {
+                let p = [ray_origin[0] + ray_dir[0] * t, ray_origin[1] + ray_dir[1] * t];
+                let (lng, lat) = flat_world_to_geo(p, &cam.flat);
+                return Some(EndurePickResult {
+                    kind: EndurePickKind::Terrain,
+                    id: 0,
+                    seed: 0.0,
+                    tile_key: String::new(),
+                    lng,
+                    lat,
+                    elev_m: 0.0,
+                    distance_m: (t * meters_per_unit) as f32,
+                    model_id: String::new(),
+                    landmark_slug: String::new(),
+                });
+            }
+        }
+        None
+    }
+
+    fn update_tile_relief_lifts(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
+        let Some(shared_ground) = context.ground else {
+            for tile in self.building_tiles.values_mut() {
+                frame.write(&tile.relief_uniform, 0, &pack_relief_lift_uniform([0.0; 4], [0.0; 4]));
+                tile.cached_lifts.clear();
+            }
+            return Ok(());
+        };
+        let ground = shared_ground.lock().expect("the ground heights");
+        let sig = ground.signature();
+        let active = ground.is_active();
+        for tile in self.building_tiles.values_mut() {
+            if !active || tile.building_anchors.is_empty() {
+                frame.write(&tile.relief_uniform, 0, &pack_relief_lift_uniform([0.0; 4], [0.0; 4]));
+                tile.cached_lifts.clear();
+                tile.relief_signature = 0;
+                continue;
+            }
+            let Some(pt) = tile.parsed_tile else {
+                frame.write(&tile.relief_uniform, 0, &pack_relief_lift_uniform([0.0; 4], [0.0; 4]));
+                tile.cached_lifts.clear();
+                continue;
+            };
+            let Some(lift) = ground.tile_lift_or_ancestor(pt, 0) else {
+                frame.write(&tile.relief_uniform, 0, &pack_relief_lift_uniform([0.0; 4], [0.0; 4]));
+                tile.cached_lifts.clear();
+                continue;
+            };
+            let tile_size_m = mercator_tile_size_meters(pt).max(1.0);
+            if tile.relief_signature != sig {
+                let mut pairs: Vec<[f32; 2]> = Vec::with_capacity(tile.building_anchors.len() / 6);
+                let mut min_m = f32::MAX;
+                let mut max_m = f32::MIN;
+                for anchor in tile.building_anchors.as_chunks::<6>().0 {
+                    let sample = |east_m: f32, north_m: f32| -> f32 {
+                        let u = (f64::from(east_m) / tile_size_m).clamp(0.0, 1.0);
+                        let v = (1.0 - f64::from(north_m) / tile_size_m).clamp(0.0, 1.0);
+                        lift.metres(u, v) as f32
+                    };
+                    let upper = sample(anchor[0], anchor[1]);
+                    let c0 = sample(anchor[2], anchor[3]);
+                    let c1 = sample(anchor[4], anchor[3]);
+                    let c2 = sample(anchor[2], anchor[5]);
+                    let c3 = sample(anchor[4], anchor[5]);
+                    let base = upper.min(c0).min(c1).min(c2).min(c3);
+                    min_m = min_m.min(base);
+                    max_m = max_m.max(upper);
+                    pairs.push([upper, base]);
+                }
+                if !pairs.is_empty() {
+                    let mut raw = Vec::with_capacity(pairs.len() * 8);
+                    for [u, b] in &pairs {
+                        raw.extend_from_slice(&u.to_le_bytes());
+                        raw.extend_from_slice(&b.to_le_bytes());
+                    }
+                    let lifts_buffer = Buffer::with_contents(&self.device, "endure building lifts", vk::BufferUsageFlags::STORAGE_BUFFER, &raw)?;
+                    let relief_group = Group::new(
+                        &self.relief_layout,
+                        "endure building relief",
+                        &[
+                            Resource::Buffer(&lifts_buffer),
+                            Resource::Buffer(&tile.relief_uniform),
+                            Resource::Image(&self.dummy_relief_image),
+                            Resource::Sampler(&self.relief_sampler),
+                        ],
+                    )?;
+                    tile.lifts_buffer = lifts_buffer;
+                    tile.relief_group = relief_group;
+                    tile.cached_lifts = pairs;
+                    tile.cached_lift_min_m = min_m;
+                    tile.cached_lift_max_m = max_m;
+                }
+                tile.relief_signature = sig;
+            }
+            let lift_count = tile.cached_lifts.len() as f32;
+            // `rise_per_metre` = worldUnitsPerMetre * strength; encode as (rise_per_metre, datum, 1.0, count).
+            let frame_vec = [lift.rise_per_metre() as f32, lift.datum_metres() as f32, 1.0, lift_count];
+            let subrect_vec = [0.0, 0.0, 0.0, tile_size_m as f32];
+            frame.write(&tile.relief_uniform, 0, &pack_relief_lift_uniform(frame_vec, subrect_vec));
+        }
+
+        // Update cached span lifts for kit pick spans too.
+        for kt in self.kit_pick_tiles.values_mut() {
+            if !active {
+                kt.cached_span_lifts_m.fill(0.0);
+                continue;
+            }
+            let Some(pt) = kt.parsed_tile else { continue };
+            let Some(lift) = ground.tile_lift_or_ancestor(pt, 0) else { continue };
+            let tile_size_m = mercator_tile_size_meters(pt).max(1.0);
+            for (dst, span) in kt.cached_span_lifts_m.iter_mut().zip(&kt.building_spans) {
+                let cx = 0.5 * f64::from(span.min_x + span.max_x);
+                let cy = 0.5 * f64::from(span.min_y + span.max_y);
+                let u = (cx / tile_size_m).clamp(0.0, 1.0);
+                let v = (1.0 - cy / tile_size_m).clamp(0.0, 1.0);
+                *dst = lift.metres(u, v) as f32;
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_world(&self, pass: &mut Pass<'_>) {
+        if self.drawn_keys.is_empty() {
+            return;
+        }
+        // 1. Contact shadow AO rings first (blended under opaque walls).
+        let has_contact = self.drawn_keys.iter().any(|k| self.building_tiles.get(k).is_some_and(|t| t.contact_index_buffer.is_some()));
+        if has_contact {
+            pass.set_pipeline(&self.pipelines.contact);
+            pass.set_group(0, &self.camera_world_group);
+            for key in &self.drawn_keys {
+                let Some(tile) = self.building_tiles.get(key) else { continue };
+                let Some(contact_ib) = &tile.contact_index_buffer else { continue };
+                pass.set_group(1, &tile.tile_group);
+                pass.set_group(2, &tile.relief_group);
+                pass.set_vertex_buffer(0, &tile.vertex_buffer, 0);
+                pass.set_index_buffer(contact_ib, 0, vk::IndexType::UINT32);
+                pass.draw_indexed(0..tile.contact_index_count, 0, 0..1);
+            }
+        }
+        // 2. Opaque procedural buildings (writes depth + SURFACE_MASK_BIT stencil).
+        pass.set_pipeline(&self.pipelines.opaque);
+        pass.set_group(0, &self.camera_world_group);
+        pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
+        for key in &self.drawn_keys {
+            let Some(tile) = self.building_tiles.get(key) else { continue };
+            let Some(opaque_ib) = &tile.opaque_index_buffer else { continue };
+            pass.set_group(1, &tile.tile_group);
+            pass.set_group(2, &tile.relief_group);
+            pass.set_vertex_buffer(0, &tile.vertex_buffer, 0);
+            pass.set_index_buffer(opaque_ib, 0, vk::IndexType::UINT32);
+            pass.draw_indexed(0..tile.opaque_index_count, 0, 0..1);
+        }
+    }
+
+    fn encode_casters(&self, pass: &mut Pass<'_>, window: usize) {
+        let keys = &self.caster_keys[window];
+        if keys.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipelines.caster);
+        pass.set_group(0, if window == 0 { &self.camera_near_group } else { &self.camera_far_group });
+        for key in keys {
+            let Some(tile) = self.building_tiles.get(key) else { continue };
+            let Some(opaque_ib) = &tile.opaque_index_buffer else { continue };
+            pass.set_group(1, &tile.tile_group);
+            pass.set_group(2, &tile.relief_group);
+            pass.set_vertex_buffer(0, &tile.vertex_buffer, 0);
+            pass.set_index_buffer(opaque_ib, 0, vk::IndexType::UINT32);
+            pass.draw_indexed(0..tile.opaque_index_count, 0, 0..1);
+        }
+    }
+}
+
+impl RenderSubsystem for EndureWorldSubsystem {
+    fn name(&self) -> &'static str {
+        "endure world"
+    }
+
+    fn layers(&self) -> &'static [RenderLayer] {
+        &[RenderLayer::ShadowCasters, RenderLayer::FarShadowCasters, RenderLayer::BuildingExtrusion]
+    }
+
+    fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
+        self.drawn_keys.clear();
+        self.caster_keys.iter_mut().for_each(Vec::clear);
+        let view = context.view;
+        let flat = &view.presentation.flat;
+        let lat_rad = latitude_from_normalized_world_y(view.presentation.camera_state.center_world_mercator[1]);
+        let wupm = world_units_per_meter(lat_rad, flat.render_map_size);
+        let meters_per_unit = (1.0 / wupm.max(1e-12)) as f32;
+
+        let (relief_active, relief_datum_metres, relief_rise_per_metre) = context
+            .ground
+            .and_then(|g| {
+                let guard = g.lock().ok()?;
+                if !guard.is_active() {
+                    return None;
+                }
+                let lift = self.building_tiles.values().find_map(|t| t.parsed_tile.and_then(|pt| guard.tile_lift_or_ancestor(pt, 0)));
+                lift.map(|l| (true, l.datum_metres(), l.rise_per_metre()))
+            })
+            .unwrap_or((false, 0.0, 0.0));
+
+        self.last_camera = Some(LastPickCamera {
+            cpu_projection_view: view.camera.projection_view,
+            eye: view.camera.eye,
+            flat: *flat,
+            world_units_per_meter: wupm,
+            planning_zoom: context.planning_zoom,
+            relief_active,
+            relief_datum_metres,
+            relief_rise_per_metre,
+        });
+
+        let resident_bytes: u64 = self.building_tiles.values().map(|t| t.byte_size).sum();
+        if view.presentation.surface_mode != SurfaceMode::Flat || self.building_tiles.is_empty() {
+            self.stats = EndureBuildingStats { resident_tiles: self.building_tiles.len(), resident_bytes, drawn_tiles: 0 };
+            *self.casters.lock().expect("endure casters") = Default::default();
+            return Ok(());
+        }
+
+        let aspect = (context.draw_width.max(1) as f32) / (context.draw_height.max(1) as f32);
+        frame.write(&self.env_buffer, 0, &self.env.to_uniform_bytes(context.time_seconds as f32, meters_per_unit, aspect));
+
+        let near_pv = context.shadows.map(|s| s.near.light_projection_view).unwrap_or(matrix::IDENTITY);
+        let far_pv = context.shadows.and_then(|s| s.far.as_ref().map(|f| f.light_projection_view)).unwrap_or(near_pv);
+        frame.write(&self.camera_world_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &near_pv));
+        frame.write(&self.camera_near_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &near_pv));
+        frame.write(&self.camera_far_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &far_pv));
+
+        self.update_tile_relief_lifts(context, frame)?;
+
+        let frustum = Volume::new(&view.camera.projection_view);
+        let light_volumes = [
+            context.shadows.map(|s| Volume::new(&s.near.light_projection_view)),
+            context.shadows.and_then(|s| s.far.as_ref().map(|f| Volume::new(&f.light_projection_view))),
+        ];
+        let mut caster_hashes = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
+
+        let mut keys: Vec<String> = self.building_tiles.keys().cloned().collect();
+        keys.sort_unstable();
+        for key in keys {
+            let Some(tile) = self.building_tiles.get_mut(&key) else { continue };
+            let (model, origin, u) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, flat);
+            let mut visible_world = true;
+            let mut center_and_radius = None;
+            if let Some((lmin, lmax)) = tile.local_aabb {
+                let min_w = [origin[0] + f64::from(lmin[0]) * u, origin[1] + f64::from(lmin[1]) * u, f64::from(lmin[2]) * u];
+                let max_w = [origin[0] + f64::from(lmax[0]) * u, origin[1] + f64::from(lmax[1]) * u, f64::from(lmax[2]) * u];
+                let c = [(min_w[0] + max_w[0]) * 0.5, (min_w[1] + max_w[1]) * 0.5, (min_w[2] + max_w[2]) * 0.5];
+                let r = ((max_w[0] - min_w[0]).powi(2) + (max_w[1] - min_w[1]).powi(2) + (max_w[2] - min_w[2]).powi(2)).sqrt() * 0.5;
+                if r > 0.0 {
+                    visible_world = frustum.holds_sphere(c, r);
+                    center_and_radius = Some((c, r));
+                }
+            }
+            let mut casts_any = false;
+            if tile.opaque_index_buffer.is_some() {
+                for (w_idx, lvol) in light_volumes.iter().enumerate() {
+                    let Some(lvol) = lvol else { continue };
+                    let visible_light = center_and_radius.is_none_or(|(c, r)| lvol.holds_sphere(c, r));
+                    if visible_light {
+                        self.caster_keys[w_idx].push(key.clone());
+                        key.hash(&mut caster_hashes[w_idx]);
+                        tile.relief_signature.hash(&mut caster_hashes[w_idx]);
+                        casts_any = true;
+                    }
+                }
+            }
+            if visible_world || casts_any {
+                frame.write(&tile.tile_uniform, 0, &pack_building_tile(&model, [origin[0] as f32, origin[1] as f32, origin[2] as f32, u as f32]));
+            }
+            if visible_world {
+                self.lru_clock += 1;
+                tile.last_used = self.lru_clock;
+                self.drawn_keys.push(key);
+            }
+        }
+        self.stats = EndureBuildingStats { resident_tiles: self.building_tiles.len(), resident_bytes, drawn_tiles: self.drawn_keys.len() };
+        let mut casters = self.casters.lock().expect("endure casters");
+        casters.casts = [!self.caster_keys[0].is_empty(), !self.caster_keys[1].is_empty()];
+        casters.contents = caster_hashes.map(|h| h.finish());
+        Ok(())
+    }
+
+    fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, _context: &FrameContext) {
+        match layer {
+            RenderLayer::BuildingExtrusion => self.encode_world(pass),
+            RenderLayer::ShadowCasters => self.encode_casters(pass, 0),
+            RenderLayer::FarShadowCasters => self.encode_casters(pass, 1),
+            _ => {}
+        }
+    }
+}

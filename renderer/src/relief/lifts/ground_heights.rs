@@ -199,6 +199,36 @@ impl GroundHeights {
         let placement = crate::relief::lifts::GroundReliefPlacement::of(tile, source);
         Some(TileLift { terrain, origin: [f64::from(placement.origin_x), f64::from(placement.origin_y)], scale: f64::from(placement.scale), datum_metres: self.datum_metres, rise_per_metre: self.rise_per_metre })
     }
+
+    /// Samples terrain elevation for any tile `(z, x, y)` (even if its zoom differs from the
+    /// basemap placement zoom) by checking the tile's placement displacement first and falling
+    /// back to the finest resident ancestor terrain tile.
+    pub fn tile_lift_or_ancestor(&self, tile: T, wrap: i32) -> Option<TileLift<'_>> {
+        if let Some(lift) = self.tile_lift(tile, wrap) {
+            return Some(lift);
+        }
+        if !self.is_active || tile.z < 0 {
+            return None;
+        }
+        for z in (0..=tile.z).rev() {
+            let shift = (tile.z - z) as u32;
+            if shift >= 32 {
+                continue;
+            }
+            let cand = T { z, x: tile.x >> shift, y: tile.y >> shift };
+            if let Some(terrain) = self.terrains.get(&tile_key(cand)) {
+                let placement = crate::relief::lifts::GroundReliefPlacement::of(tile, cand);
+                return Some(TileLift {
+                    terrain,
+                    origin: [f64::from(placement.origin_x), f64::from(placement.origin_y)],
+                    scale: f64::from(placement.scale),
+                    datum_metres: self.datum_metres,
+                    rise_per_metre: self.rise_per_metre,
+                });
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]

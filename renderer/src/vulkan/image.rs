@@ -412,7 +412,7 @@ pub(super) fn record_uploads(device: &Device, commands: vk::CommandBuffer) {
     let nothing = (vk::ImageLayout::UNDEFINED, vk::AccessFlags::empty());
     let written = (vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE);
     let sampled = (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::SHADER_READ);
-    let (shaders, copies) = (vk::PipelineStageFlags::FRAGMENT_SHADER, vk::PipelineStageFlags::TRANSFER);
+    let (shaders, copies) = (vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER, vk::PipelineStageFlags::TRANSFER);
     let raw = device.raw();
     // Safety: the images are live until the frame being recorded is done, and so are the staging buffers, left to the trash here.
     unsafe {
@@ -465,6 +465,21 @@ pub struct Sampler(Arc<SamplerInner>);
 impl Sampler {
     pub fn linear(device: &Arc<Device>) -> Result<Sampler, VulkanError> {
         Sampler::new(device, None, None)
+    }
+
+    /// Reads the nearest texel with no mip filtering (e.g. palette lookup tables).
+    pub fn nearest(device: &Arc<Device>) -> Result<Sampler, VulkanError> {
+        let info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::NEAREST)
+            .min_filter(vk::Filter::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .max_lod(0.0);
+        // Safety: the description lives through the call.
+        let raw = unsafe { device.raw().create_sampler(&info, None) }.map_err(VulkanError::at("a nearest sampler"))?;
+        Ok(Sampler(Arc::new(SamplerInner { device: device.clone(), raw })))
     }
 
     /// Reads between an image's levels too, and along a slanted surface up

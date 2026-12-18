@@ -66,7 +66,8 @@ use crate::shadows::{ShadowInput, ShadowWindows};
 use crate::settings::{CameraPadding, AttributionSettings, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings};
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
-use crate::model_tiles::{ModelTileStats, ModelTilesSubsystem};
+use crate::endure::{EndureBuildingStats, EndureEnvironmentConfig, EndureKitBuildingPickSpan, EndurePickResult, EndureWorldSubsystem};
+use crate::model_tiles::{LANDMARK_MINIMUM_ZOOM, ModelTileStats, ModelTilesSubsystem};
 use crate::scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit, SceneModelsSubsystem};
 use crate::screen::{ProjectionBasis, ScreenProjection};
 use crate::coverage_grid::CoverageGridSubsystem;
@@ -399,7 +400,11 @@ pub struct MapEngine {
     /// are kept on disk and whether that is emptied first.
     model_tiles: Option<ModelTilesSubsystem>,
     model_archive: crate::settings::ModelArchiveSettings,
+    landmark_archive_url: Option<String>,
     model_cache: (Option<std::path::PathBuf>, bool),
+    /// Endure Run 1 subsystem (procedural buildings, relief grounding, picking).
+    endure: Option<EndureWorldSubsystem>,
+    endure_env: EndureEnvironmentConfig,
     /// The debug colour of ground no tile covers, `set_uncovered_color`.
     uncovered_color: Option<[f64; 4]>,
     starfield: StarfieldSubsystem,
@@ -683,7 +688,10 @@ impl MapEngine {
             model_files: Arc::new(DiskFiles),
             model_tiles: None,
             model_archive: settings.model_archive.clone(),
+            landmark_archive_url: None,
             model_cache: (tiles.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch),
+            endure: None,
+            endure_env: EndureEnvironmentConfig::default(),
             uncovered_color: None,
             starfield,
             horizon,
@@ -1176,19 +1184,193 @@ impl MapEngine {
 
     /// Makes what draws the model archive's tiles, for a map that has an archive.
     fn ensure_model_tiles(&mut self) {
-        if self.model_tiles.is_some() || self.model_archive.archive_url.is_none() {
+        if self.model_tiles.is_some() || (self.model_archive.archive_url.is_none() && self.landmark_archive_url.is_none()) {
             return;
         }
         let casters = self.flat_tiles.share_casters();
         let (cache_dir, clears) = self.model_cache.clone();
         match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.standing_bindings(), casters, self.flat_tiles.replaced_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
-            Ok(made) => self.model_tiles = Some(made),
+            Ok(mut made) => {
+                made.set_landmark_archive(self.landmark_archive_url.clone());
+                made.set_night_factor(self.endure_env.night);
+                self.model_tiles = Some(made);
+            }
             Err(error) => {
                 log::error!("the model archive's tiles were not made: {error}");
                 // Not tried again with every frame.
                 self.model_archive.archive_url = None;
+                self.landmark_archive_url = None;
             }
         }
+    }
+
+    /// Lazily creates the Endure Run 1 Vulkan subsystem.
+    fn ensure_endure(&mut self) -> Result<&mut EndureWorldSubsystem, EngineError> {
+        if self.endure.is_none() {
+            let casters = self.flat_tiles.share_casters();
+            let replaced = self.flat_tiles.replaced_buildings();
+            let mut made = EndureWorldSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), casters, replaced)?;
+            made.set_environment(self.endure_env);
+            self.endure = Some(made);
+        }
+        Ok(self.endure.as_mut().expect("initialized above"))
+    }
+
+    /// Sets or clears the primary model-tile archive URL (PMTiles path/URL or addressed `{z}/{x}/{y}.tile` template).
+    pub fn set_model_archive_url(&mut self, url: Option<String>) {
+        let normalized = url.and_then(|raw| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        if self.model_archive.archive_url == normalized {
+            return;
+        }
+        self.model_archive.archive_url = normalized;
+        if let Some(tiles) = &mut self.model_tiles {
+            tiles.set_settings(&self.model_archive, self.scene.extrusion.rise_seconds);
+        } else if self.model_archive.archive_url.is_some() {
+            self.ensure_model_tiles();
+        }
+    }
+
+    /// Sets or clears the dedicated distant-horizon landmark archive URL (PMTiles or addressed `{z}/{x}/{y}.tile`).
+    pub fn set_landmark_archive_url(&mut self, url: Option<String>) {
+        let normalized = url.and_then(|raw| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        if self.landmark_archive_url == normalized {
+            return;
+        }
+        self.landmark_archive_url = normalized.clone();
+        if let Some(tiles) = &mut self.model_tiles {
+            tiles.set_landmark_archive(normalized);
+        } else if self.landmark_archive_url.is_some() {
+            self.ensure_model_tiles();
+        }
+    }
+
+    /// Suppresses plain extruded basemap buildings matching any of `ids` (raw 44-bit OSM IDs or Protomaps feature IDs).
+    pub fn set_suppressed_building_ids(&mut self, ids: &[u64]) {
+        self.flat_tiles.replaced_buildings().lock().expect("the replaced buildings").set_app_hidden_osm_ids(ids.iter().copied());
+    }
+
+    /// Sets lighting, atmosphere, night/dusk, snow/wetness, fog, and highlight state for Endure buildings & archive models.
+    pub fn set_endure_environment(&mut self, config: EndureEnvironmentConfig) {
+        self.endure_env = config;
+        if let Some(tiles) = &mut self.model_tiles {
+            tiles.set_night_factor(config.night);
+        }
+        if let Some(endure) = &mut self.endure {
+            endure.set_environment(config);
+        }
+    }
+
+    /// Uploads procedural building palette v4 (sRGB Nearest) and facade atlas v2 (sRGB linear-mipmapped).
+    pub fn set_procedural_building_textures(&mut self, palette_rgba: &[u8], pal_w: u32, pal_h: u32, facade_rgba: &[u8], fac_w: u32, fac_h: u32) -> Result<(), EngineError> {
+        let endure = self.ensure_endure()?;
+        endure.set_procedural_building_textures(palette_rgba, pal_w, pal_h, facade_rgba, fac_w, fac_h)?;
+        Ok(())
+    }
+
+    /// Fallible upload of a strict v2 14-float procedural building tile with relief anchors and pick spans.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_upsert_procedural_building_tile_with_spans(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+        building_anchors: &[f32],
+        building_spans: Vec<EndureKitBuildingPickSpan>,
+        byte_budget_bytes: usize,
+    ) -> Result<(), String> {
+        let endure = self.ensure_endure().map_err(|e| e.to_string())?;
+        endure.try_upsert_procedural_building_tile_with_spans(key, tile_lat, tile_lng, vertices, opaque_indices, contact_indices, building_anchors, building_spans, byte_budget_bytes)
+    }
+
+    /// Uploads a strict v2 14-float procedural building tile with relief anchors and pick spans, logging loudly on error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_procedural_building_tile_with_spans(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+        building_anchors: &[f32],
+        building_spans: Vec<EndureKitBuildingPickSpan>,
+        byte_budget_bytes: usize,
+    ) {
+        if let Err(err) = self.try_upsert_procedural_building_tile_with_spans(key.clone(), tile_lat, tile_lng, vertices, opaque_indices, contact_indices, building_anchors, building_spans, byte_budget_bytes) {
+            log::error!("[Endure] rejecting invalid procedural building tile '{key}': {err}");
+        }
+    }
+
+    /// Uploads a strict v2 14-float procedural building tile with relief anchors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_procedural_building_tile_with_anchors(&mut self, key: String, tile_lat: f64, tile_lng: f64, vertices: &[f32], opaque_indices: &[u32], contact_indices: &[u32], building_anchors: &[f32], byte_budget_bytes: usize) {
+        self.upsert_procedural_building_tile_with_spans(key, tile_lat, tile_lng, vertices, opaque_indices, contact_indices, building_anchors, Vec::new(), byte_budget_bytes);
+    }
+
+    /// Uploads a strict v2 14-float procedural building tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_procedural_building_tile(&mut self, key: String, tile_lat: f64, tile_lng: f64, vertices: &[f32], opaque_indices: &[u32], contact_indices: &[u32], byte_budget_bytes: usize) {
+        self.upsert_procedural_building_tile_with_spans(key, tile_lat, tile_lng, vertices, opaque_indices, contact_indices, &[], Vec::new(), byte_budget_bytes);
+    }
+
+    pub fn remove_procedural_building_tile(&mut self, key: &str) {
+        if let Some(endure) = &mut self.endure {
+            endure.remove_procedural_building_tile(key);
+        }
+    }
+
+    /// Registers per-building kit pick spans for Run 1 nearest-hit picking.
+    pub fn upsert_kit_pick_spans(&mut self, key: String, tile_lat: f64, tile_lng: f64, spans: Vec<EndureKitBuildingPickSpan>) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.upsert_kit_pick_spans(key, tile_lat, tile_lng, spans);
+        }
+    }
+
+    pub fn remove_kit_pick_spans(&mut self, key: &str) {
+        if let Some(endure) = &mut self.endure {
+            endure.remove_kit_pick_spans(key);
+        }
+    }
+
+    /// Nearest-hit ray picking across kit spans, archive/landmark models, procedural buildings, and terrain.
+    /// `screen_x` / `screen_y` are in device pixels from the top-left of the drawable.
+    pub fn pick_endure(&self, screen_x: f32, screen_y: f32) -> Option<EndurePickResult> {
+        if let Some(endure) = &self.endure {
+            return endure.pick_with_models(screen_x, screen_y, self.width, self.height, self.model_tiles.as_ref());
+        }
+        None
+    }
+
+    /// Initializes the Endure subsystem if needed so picking against archive/landmark models works even
+    /// before any procedural building tile is uploaded.
+    pub fn enable_endure(&mut self) -> Result<(), EngineError> {
+        let _ = self.ensure_endure()?;
+        Ok(())
+    }
+
+    pub fn endure_stats(&self) -> EndureBuildingStats {
+        self.endure.as_ref().map_or_else(EndureBuildingStats::default, EndureWorldSubsystem::stats)
+    }
+
+    /// Checks whether a non-landmark instanced prop at `(lng, lat, elev_m)` is suppressed by an active archive model footprint.
+    pub fn endure_is_prop_suppressed(&self, lng: f64, lat: f64, elev_m: f32, is_landmark: bool) -> bool {
+        let rb = self.flat_tiles.replaced_buildings();
+        let guard = rb.lock().expect("the replaced buildings");
+        crate::endure::is_prop_suppressed_by_model_footprints(lng, lat, elev_m, is_landmark, &guard.model_footprints)
+    }
+
+    /// Snapshot of currently active archive model footprints (for tree & prop suppression proofs).
+    pub fn active_model_footprints(&self) -> Vec<crate::tiles::hidden_buildings::ArchiveModelFootprint> {
+        self.flat_tiles.replaced_buildings().lock().expect("the replaced buildings").model_footprints.clone()
     }
 
     /// The pin the last frame drew at a point, in points from the top left as the gestures are: what a tap there finds.
@@ -1980,8 +2162,10 @@ impl MapEngine {
 
     /// Draws a frame, and says whether the window took it.
     fn draw_frame(&mut self) -> Result<(FrameStats, bool), EngineError> {
-        // The model archive's tiles are made by the first frame that draws from their zoom.
-        if self.model_tiles.is_none() && self.model_archive.archive_url.is_some() && self.camera.planning_zoom() >= self.model_archive.minimum_zoom && !self.is_spherical() {
+        // The model archive's tiles are made by the first frame that draws from their zoom (or landmark zoom).
+        let wants_models = (self.model_archive.archive_url.is_some() && self.camera.planning_zoom() >= self.model_archive.minimum_zoom)
+            || (self.landmark_archive_url.is_some() && self.camera.planning_zoom() >= LANDMARK_MINIMUM_ZOOM);
+        if self.model_tiles.is_none() && wants_models && !self.is_spherical() {
             self.ensure_model_tiles();
         }
         let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
@@ -2063,6 +2247,9 @@ impl MapEngine {
         }
         if let Some(tiles) = &mut self.model_tiles {
             subsystems.push(tiles);
+        }
+        if let Some(endure) = &mut self.endure {
+            subsystems.push(endure);
         }
         subsystems.extend::<[&mut dyn RenderSubsystem; 3]>([&mut self.flat_tiles, &mut self.ground_shadow_mask, &mut self.horizon]);
         // After the tiles, which hand it the frame's label sources as they plan.

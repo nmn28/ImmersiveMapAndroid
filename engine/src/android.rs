@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
+use map_renderer::endure::{EndureEnvironmentConfig, EndureKitBuildingPickSpan, EndurePickKind, EndurePickResult};
 use map_renderer::labels::atlases::LabelImages;
 use map_renderer::layers::{FlatShapes, GeoJsonError, Layer, LayerSourceData, LayerSourceError, LayerStyles};
 use map_renderer::pins::{Pin, PinImages};
@@ -58,6 +59,8 @@ pub enum MapEngineError {
     /// The bytes are not a style file the engine draws by: not one at all,
     /// damaged, of another layout, or not whole.
     StyleFile { reason: String },
+    /// A procedural building tile failed strict v2 14-float vertex validation.
+    BuildingTile { reason: String },
 }
 
 impl std::fmt::Display for MapEngineError {
@@ -65,6 +68,7 @@ impl std::fmt::Display for MapEngineError {
         match self {
             Self::Creation { reason } => write!(f, "the engine could not be made: {reason}"),
             Self::StyleFile { reason } => write!(f, "the style file could not be read: {reason}"),
+            Self::BuildingTile { reason } => write!(f, "the procedural building tile was rejected: {reason}"),
         }
     }
 }
@@ -737,6 +741,195 @@ pub struct FramePicture {
     pub width: u32,
     pub offset_x: f64,
     pub offset_y: f64,
+}
+
+/// Endure Run 1 environment uniform (lighting, night/dusk, snow/wetness, fog, highlightSeed).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureEnvironment {
+    #[uniffi(default = 0.45)]
+    pub sun_dir_x: f32,
+    #[uniffi(default = -0.45)]
+    pub sun_dir_y: f32,
+    #[uniffi(default = 0.77)]
+    pub sun_dir_z: f32,
+    #[uniffi(default = 0.0)]
+    pub night: f32,
+    #[uniffi(default = 1.0)]
+    pub sun_color_r: f32,
+    #[uniffi(default = 0.96)]
+    pub sun_color_g: f32,
+    #[uniffi(default = 0.90)]
+    pub sun_color_b: f32,
+    #[uniffi(default = 0.0)]
+    pub dusk: f32,
+    #[uniffi(default = 0.38)]
+    pub ambient_color_r: f32,
+    #[uniffi(default = 0.44)]
+    pub ambient_color_g: f32,
+    #[uniffi(default = 0.54)]
+    pub ambient_color_b: f32,
+    #[uniffi(default = 13.0)]
+    pub local_hour: f32,
+    #[uniffi(default = 0.76)]
+    pub fog_color_r: f32,
+    #[uniffi(default = 0.84)]
+    pub fog_color_g: f32,
+    #[uniffi(default = 0.92)]
+    pub fog_color_b: f32,
+    #[uniffi(default = 600.0)]
+    pub fog_near_m: f32,
+    #[uniffi(default = 4200.0)]
+    pub fog_far_m: f32,
+    #[uniffi(default = 0.0)]
+    pub snow_depth: f32,
+    #[uniffi(default = 0.0)]
+    pub wetness: f32,
+    #[uniffi(default = 0.35)]
+    pub bloom_strength: f32,
+    #[uniffi(default = 0.35)]
+    pub ssao_strength: f32,
+    #[uniffi(default = 0.0)]
+    pub lightning_flash: f32,
+    #[uniffi(default = 0.0)]
+    pub highlight_seed: f32,
+    #[uniffi(default = 0.0)]
+    pub avatar_cutout_x: f32,
+    #[uniffi(default = 0.0)]
+    pub avatar_cutout_y: f32,
+    #[uniffi(default = 0.0)]
+    pub avatar_cutout_depth: f32,
+    #[uniffi(default = 0.0)]
+    pub avatar_cutout_radius: f32,
+    #[uniffi(default = 0.0)]
+    pub ice_cover: f32,
+    #[uniffi(default = 0.0)]
+    pub river_ice_cover: f32,
+    #[uniffi(default = 0.0)]
+    pub sea_ice_cover: f32,
+    #[uniffi(default = 0.25)]
+    pub ice_thickness_m: f32,
+    #[uniffi(default = 3.5)]
+    pub wind_speed_mps: f32,
+    #[uniffi(default = 0.8)]
+    pub wind_dir_x: f32,
+    #[uniffi(default = 0.6)]
+    pub wind_dir_y: f32,
+    #[uniffi(default = 0.6)]
+    pub swell_height_m: f32,
+    #[uniffi(default = 0.0)]
+    pub rain_intensity: f32,
+    #[uniffi(default = 0.2)]
+    pub cloud_cover: f32,
+    #[uniffi(default = 0.35)]
+    pub sky_color_r: f32,
+    #[uniffi(default = 0.60)]
+    pub sky_color_g: f32,
+    #[uniffi(default = 0.92)]
+    pub sky_color_b: f32,
+    #[uniffi(default = 0.78)]
+    pub horizon_color_r: f32,
+    #[uniffi(default = 0.86)]
+    pub horizon_color_g: f32,
+    #[uniffi(default = 0.94)]
+    pub horizon_color_b: f32,
+}
+
+impl From<FfiEndureEnvironment> for EndureEnvironmentConfig {
+    fn from(v: FfiEndureEnvironment) -> Self {
+        Self {
+            sun_dir: [v.sun_dir_x, v.sun_dir_y, v.sun_dir_z],
+            night: v.night,
+            sun_color: [v.sun_color_r, v.sun_color_g, v.sun_color_b],
+            dusk: v.dusk,
+            ambient_color: [v.ambient_color_r, v.ambient_color_g, v.ambient_color_b],
+            local_hour: v.local_hour,
+            fog_color: [v.fog_color_r, v.fog_color_g, v.fog_color_b],
+            fog_near_m: v.fog_near_m,
+            fog_far_m: v.fog_far_m,
+            snow_depth: v.snow_depth,
+            wetness: v.wetness,
+            bloom_strength: v.bloom_strength,
+            ssao_strength: v.ssao_strength,
+            lightning_flash: v.lightning_flash,
+            highlight_seed: v.highlight_seed,
+            avatar_cutout: [v.avatar_cutout_x, v.avatar_cutout_y, v.avatar_cutout_depth, v.avatar_cutout_radius],
+            ice_cover: v.ice_cover,
+            river_ice_cover: v.river_ice_cover,
+            sea_ice_cover: v.sea_ice_cover,
+            ice_thickness_m: v.ice_thickness_m,
+            wind_speed_mps: v.wind_speed_mps,
+            wind_dir_xy: [v.wind_dir_x, v.wind_dir_y],
+            swell_height_m: v.swell_height_m,
+            rain_intensity: v.rain_intensity,
+            cloud_cover: v.cloud_cover,
+            sky_color: [v.sky_color_r, v.sky_color_g, v.sky_color_b],
+            horizon_color: [v.horizon_color_r, v.horizon_color_g, v.horizon_color_b],
+        }
+    }
+}
+
+/// Per-building Z-up tile-local AABB span for non-zero `osm_id` ray picking.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiEndureKitBuildingPickSpan {
+    pub osm_id: u64,
+    pub seed: f32,
+    pub min_x: f32,
+    pub min_y: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub max_z: f32,
+}
+
+impl From<FfiEndureKitBuildingPickSpan> for EndureKitBuildingPickSpan {
+    fn from(v: FfiEndureKitBuildingPickSpan) -> Self {
+        Self { osm_id: v.osm_id, seed: v.seed, min_x: v.min_x, min_y: v.min_y, min_z: v.min_z, max_x: v.max_x, max_y: v.max_y, max_z: v.max_z }
+    }
+}
+
+/// Classification of what a screen-space pick ray intersected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiEndurePickKind {
+    Pin2D,
+    RouteMvt,
+    InstancedProp,
+    ProceduralBuilding,
+    GroundWater,
+    Terrain,
+}
+
+impl From<EndurePickKind> for FfiEndurePickKind {
+    fn from(v: EndurePickKind) -> Self {
+        match v {
+            EndurePickKind::Pin2D => Self::Pin2D,
+            EndurePickKind::RouteMvt => Self::RouteMvt,
+            EndurePickKind::InstancedProp => Self::InstancedProp,
+            EndurePickKind::ProceduralBuilding => Self::ProceduralBuilding,
+            EndurePickKind::GroundWater => Self::GroundWater,
+            EndurePickKind::Terrain => Self::Terrain,
+        }
+    }
+}
+
+/// Result of `ImmersiveMapEngine::pick(screen_x, screen_y)`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndurePickResult {
+    pub kind: FfiEndurePickKind,
+    pub id: u64,
+    pub seed: f32,
+    pub tile_key: String,
+    pub lng: f64,
+    pub lat: f64,
+    pub elev_m: f32,
+    pub distance_m: f32,
+    pub model_id: String,
+    pub landmark_slug: String,
+}
+
+impl From<EndurePickResult> for FfiEndurePickResult {
+    fn from(v: EndurePickResult) -> Self {
+        Self { kind: v.kind.into(), id: v.id, seed: v.seed, tile_key: v.tile_key, lng: v.lng, lat: v.lat, elev_m: v.elev_m, distance_m: v.distance_m, model_id: v.model_id, landmark_slug: v.landmark_slug }
+    }
 }
 
 /// The map's engine, drawing to one native window, or to a picture of its own.
@@ -1591,6 +1784,84 @@ impl ImmersiveMapEngine {
                 false
             }
         }
+    }
+
+    // ---- Endure Run 1: Procedural Buildings, Addressed/Landmark Model Tiles & Nearest-Hit Picking ----
+
+    /// Configures the primary model-tile archive URL (PMTiles path/URL or addressed `{z}/{x}/{y}.tile` template).
+    pub fn set_model_archive(&self, url: Option<String>) {
+        self.engine().set_model_archive_url(url);
+    }
+
+    /// Configures the dedicated distant-horizon landmark archive URL (PMTiles or addressed `{z}/{x}/{y}.tile`).
+    pub fn set_landmark_archive(&self, url: Option<String>) {
+        self.engine().set_landmark_archive_url(url);
+    }
+
+    /// Suppresses plain extruded basemap buildings matching `ids` (raw 44-bit OSM IDs or Protomaps feature IDs).
+    pub fn set_hidden_building_ids(&self, ids: Vec<u64>) {
+        self.engine().set_suppressed_building_ids(&ids);
+    }
+
+    /// Updates the Endure environment uniform (sun/night/dusk/fog/snow/wetness/highlightSeed)
+    /// and syncs `night` to the model-tile subsystem.
+    pub fn set_endure_environment(&self, env: FfiEndureEnvironment) {
+        self.engine().set_endure_environment(env.into());
+    }
+
+    /// Uploads procedural building palette v4 (sRGB Nearest) and facade atlas v2 (sRGB linear-mipmapped).
+    pub fn set_procedural_building_textures(&self, palette_rgba: Vec<u8>, pal_w: u32, pal_h: u32, facade_rgba: Vec<u8>, fac_w: u32, fac_h: u32) {
+        if let Err(err) = self.engine().set_procedural_building_textures(&palette_rgba, pal_w, pal_h, &facade_rgba, fac_w, fac_h) {
+            log::error!("failed to upload procedural building textures: {err}");
+        }
+    }
+
+    /// Uploads or replaces a strict v2 14-float procedural building tile with optional relief anchors
+    /// and pick spans. Rejects legacy v1 (12-float) and malformed buffers loudly with `MapEngineError::BuildingTile`.
+    #[uniffi::method(default(building_anchors = [], building_spans = []))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_procedural_building_tile(
+        &self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: Vec<f32>,
+        opaque_indices: Vec<u32>,
+        contact_indices: Vec<u32>,
+        byte_budget_bytes: u64,
+        building_anchors: Vec<f32>,
+        building_spans: Vec<FfiEndureKitBuildingPickSpan>,
+    ) -> Result<(), MapEngineError> {
+        let budget = usize::try_from(byte_budget_bytes).unwrap_or(usize::MAX);
+        let spans: Vec<EndureKitBuildingPickSpan> = building_spans.into_iter().map(Into::into).collect();
+        self.engine()
+            .try_upsert_procedural_building_tile_with_spans(key, tile_lat, tile_lng, &vertices, &opaque_indices, &contact_indices, &building_anchors, spans, budget)
+            .map_err(|reason| {
+                log::error!("procedural building tile rejected: {reason}");
+                MapEngineError::BuildingTile { reason }
+            })
+    }
+
+    /// Removes a procedural building tile by key.
+    pub fn remove_procedural_building_tile(&self, key: String) {
+        self.engine().remove_procedural_building_tile(&key);
+    }
+
+    /// Registers per-building kit pick spans for nearest-hit ray picking.
+    pub fn upsert_kit_pick_spans(&self, key: String, tile_lat: f64, tile_lng: f64, building_spans: Vec<FfiEndureKitBuildingPickSpan>) {
+        let spans: Vec<EndureKitBuildingPickSpan> = building_spans.into_iter().map(Into::into).collect();
+        self.engine().upsert_kit_pick_spans(key, tile_lat, tile_lng, spans);
+    }
+
+    /// Removes kit pick spans for a tile.
+    pub fn remove_kit_pick_spans(&self, key: String) {
+        self.engine().remove_kit_pick_spans(&key);
+    }
+
+    /// Nearest-hit ray picking at `(screen_x, screen_y)` in device pixels across kit building spans,
+    /// archive/landmark models, procedural buildings, and terrain.
+    pub fn pick(&self, screen_x: f32, screen_y: f32) -> Option<FfiEndurePickResult> {
+        self.engine().pick_endure(screen_x, screen_y).map(Into::into)
     }
 }
 

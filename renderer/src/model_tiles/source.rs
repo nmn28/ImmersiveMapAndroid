@@ -41,7 +41,21 @@ pub const HOSTED_TILE_URL_TEMPLATE: &str = "https://tiles.immersivemap.dev/model
 
 /// The folder of the model tiles under the host's cache folder, and the version of its layout.
 const ROOT_FOLDER: &str = "immersivemap-model-tiles";
+/// Dedicated cache folder for the distant-horizon landmark archive.
+pub const LANDMARK_ROOT_FOLDER: &str = "immersivemap-landmark-tiles";
 const LAYOUT: &str = "v1";
+
+/// Returns `true` when `url` is a per-tile addressed template containing `{z}`, `{x}`, and `{y}`.
+pub fn is_addressed_template(url: &str) -> bool {
+    url.contains("{z}") && url.contains("{x}") && url.contains("{y}")
+}
+
+/// Strips any trailing query string (`?...`) from `url` so rotating signed URL parameters
+/// (e.g. CloudFront `?Policy=...&Signature=...&Key-Pair-Id=...`) hash to the same on-disk
+/// ETag cache folder and keep `If-None-Match` -> `304` hits across signature refreshes.
+pub fn strip_query_for_cache_identity(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(base, _)| base)
+}
 /// The file that remembers the upload last seen, and the folder of a host that sends no ETag.
 const CURRENT_FILE: &str = "current";
 const UNVERSIONED: &str = "unversioned";
@@ -96,9 +110,15 @@ fn version_name(etag: &str) -> String {
 }
 
 impl ModelTileSource {
-    /// The source of the archive at `url`, an address, or a `file:` URL or
+    /// The source of the archive at `url`, an addressed `{z}/{x}/{y}` template, or a `file:` URL or
     /// an absolute path that reads it from disk (`ArchiveFile::of_location`), keeping up to `quota` bytes of its tiles under `cache_dir`.
     pub fn new(url: &str, headers: &[(String, String)], cache_dir: Option<&Path>, quota: u64, clears: bool) -> ModelTileSource {
+        ModelTileSource::new_with_root_folder(url, headers, cache_dir, ROOT_FOLDER, quota, clears)
+    }
+
+    /// Same as [`ModelTileSource::new`], storing cached tiles under a custom root folder
+    /// (e.g. [`LANDMARK_ROOT_FOLDER`]) so primary and landmark caches never collide.
+    pub fn new_with_root_folder(url: &str, headers: &[(String, String)], cache_dir: Option<&Path>, root_folder: &str, quota: u64, clears: bool) -> ModelTileSource {
         let (location, headers_of) = (url.to_owned(), headers.to_vec());
         let file = ArchiveFile::of_location(url);
         let opens = move || {
@@ -108,13 +128,23 @@ impl ModelTileSource {
             };
             Archive::of_model_tiles(ranges)
         };
-        let addressed = (url == HOSTED_ARCHIVE_URL).then(|| TileAddresses::new(HOSTED_TILE_URL_TEMPLATE, u8::MAX, headers.to_vec()));
-        ModelTileSource::with(Box::new(opens), url, addressed, cache_dir, quota, clears)
+        let (addressed, cache_identity) = if url == HOSTED_ARCHIVE_URL {
+            (Some(TileAddresses::new(HOSTED_TILE_URL_TEMPLATE, u8::MAX, headers.to_vec())), url)
+        } else if is_addressed_template(url) {
+            (Some(TileAddresses::new(url, u8::MAX, headers.to_vec())), strip_query_for_cache_identity(url))
+        } else {
+            (None, strip_query_for_cache_identity(url))
+        };
+        ModelTileSource::with_root_folder(Box::new(opens), cache_identity, addressed, cache_dir, root_folder, quota, clears)
     }
 
     /// The same over whatever archive `opens` makes, which a test gives.
     pub fn with(opens: Box<dyn Fn() -> Archive + Send + Sync>, identity: &str, addressed: Option<TileAddresses>, cache_dir: Option<&Path>, quota: u64, clears: bool) -> ModelTileSource {
-        let root = cache_dir.map(|cache| cache.join(ROOT_FOLDER));
+        ModelTileSource::with_root_folder(opens, identity, addressed, cache_dir, ROOT_FOLDER, quota, clears)
+    }
+
+    pub fn with_root_folder(opens: Box<dyn Fn() -> Archive + Send + Sync>, identity: &str, addressed: Option<TileAddresses>, cache_dir: Option<&Path>, root_folder: &str, quota: u64, clears: bool) -> ModelTileSource {
+        let root = cache_dir.map(|cache| cache.join(root_folder));
         // The style file's clearing of the disk as the app starts: once in the life of the process.
         static CLEARED: std::sync::Once = std::sync::Once::new();
         if clears && let Some(root) = &root {
@@ -495,6 +525,48 @@ pub mod tests {
         std::fs::create_dir_all(&old).expect("a folder");
         let _ = host.source(&cache);
         assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn custom_addressed_template_preserves_signed_query_and_shares_etag_cache_across_signature_refresh() {
+        let cache = cache_folder("signed-addressed");
+        let host = Host::default();
+        host.set(Some((b"immt-v7", "\"etag-v7\"")));
+        let url_sig1 = "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=AAA&Signature=SIG1&Key-Pair-Id=K1";
+        let url_sig2 = "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=BBB&Signature=SIG2&Key-Pair-Id=K2";
+        assert!(is_addressed_template(url_sig1));
+        assert_eq!(strip_query_for_cache_identity(url_sig1), strip_query_for_cache_identity(url_sig2));
+
+        let make_source = |template: &str| {
+            let h = host.clone();
+            let addresses = TileAddresses::with_fetch(template, u8::MAX, move |url, etag| {
+                h.asked.lock().expect("the log").push((url.to_owned(), etag.map(str::to_owned)));
+                let answer = |status, etag: Option<&String>, body: Vec<u8>| crate::tiles::source::Answer { status, retry_after: None, etag: etag.cloned(), body };
+                Ok(match &*h.tile.lock().expect("the tile") {
+                    None => answer(204, None, Vec::new()),
+                    Some((_, tag)) if etag == Some(tag.as_str()) => answer(304, Some(tag), Vec::new()),
+                    Some((bytes, tag)) => answer(200, Some(tag), bytes.clone()),
+                })
+            });
+            ModelTileSource::with(
+                Box::new(|| Archive::of_model_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))),
+                strip_query_for_cache_identity(template),
+                Some(addresses),
+                Some(&cache),
+                1 << 20,
+                false,
+            )
+        };
+
+        // Session 1 with signature 1: fetches tile with signed query intact and writes ETag.
+        assert_eq!(make_source(url_sig1).tile(HELD).ok(), Some(Outcome::Tile(b"immt-v7".to_vec())));
+        // Session 2 with refreshed signature 2: hits the SAME cache directory, sends If-None-Match, gets 304 -> serves disk copy!
+        assert_eq!(make_source(url_sig2).tile(HELD).ok(), Some(Outcome::Tile(b"immt-v7".to_vec())));
+        let asked = host.asked.lock().expect("the log");
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0], ("https://assets.endure.health/tiles/models/v7/14/9904/5120.tile?Policy=AAA&Signature=SIG1&Key-Pair-Id=K1".to_owned(), None));
+        assert_eq!(asked[1], ("https://assets.endure.health/tiles/models/v7/14/9904/5120.tile?Policy=BBB&Signature=SIG2&Key-Pair-Id=K2".to_owned(), Some("\"etag-v7\"".to_owned())));
         let _ = std::fs::remove_dir_all(&cache);
     }
 }
