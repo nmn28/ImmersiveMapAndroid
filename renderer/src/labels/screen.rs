@@ -34,7 +34,7 @@ use super::cache::{LabelSource, record};
 use super::prepare::{BaseLabelPrepare, LabelBaseSettings, LabelFrameInput, ROAD_GLYPH_FLOATS};
 use super::tile_labels::{LABEL_VERTEX_BYTES, TileLabels};
 use crate::frame::{FrameContext, RenderSubsystem};
-use crate::tiles::buildings::SharedBuildingRise;
+use crate::tiles::buildings::SharedRoofs;
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::vulkan::passes::{FramePass, Subpass};
 use crate::vulkan::pipeline::{Blend, Color, Cull, DepthTest, VertexBuffer};
@@ -171,8 +171,8 @@ pub fn route_shield_record(style: &RouteShieldRunStyle, palette: &[f32]) -> [f32
 pub struct ScreenLabelSubsystem {
     device: Arc<Device>,
     sources: SharedLabelSources,
-    /// The frame's building rise, written by the tiles: the labels on the roofs stand on it.
-    building_rise: SharedBuildingRise,
+    /// The frame's roofs, written by the tiles: the labels on them stand there.
+    roofs: SharedRoofs,
     prepare: BaseLabelPrepare,
     label_opacity: LabelOpacity,
     /// In `Kind`'s order.
@@ -195,7 +195,7 @@ pub struct ScreenLabelSubsystem {
 }
 
 impl ScreenLabelSubsystem {
-    pub fn new(device: &Arc<Device>, pass: &FramePass, atlases: LabelAtlases, sources: SharedLabelSources, building_rise: SharedBuildingRise, settings: LabelBaseSettings) -> Result<ScreenLabelSubsystem, VulkanError> {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, atlases: LabelAtlases, sources: SharedLabelSources, roofs: SharedRoofs, settings: LabelBaseSettings) -> Result<ScreenLabelSubsystem, VulkanError> {
         let shader = Shader::new("labels", &label_text_source(map_shaders::source("labels/shaders/label-text.wgsl").expect("map-shaders has the label shader"))?)?;
         let frame_layout = GroupLayout::new(device, "label frame", &[Binding::Uniform, Binding::Storage, Binding::Storage])?;
         let draw_layout = GroupLayout::new(device, "label draws", &[Binding::Storage])?;
@@ -233,7 +233,7 @@ impl ScreenLabelSubsystem {
         Ok(ScreenLabelSubsystem {
             device: device.clone(),
             sources,
-            building_rise,
+            roofs,
             prepare: BaseLabelPrepare::new(settings),
             label_opacity: LabelOpacity::solid(),
             pipelines,
@@ -385,7 +385,7 @@ impl RenderSubsystem for ScreenLabelSubsystem {
 
     fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
         let sources = std::mem::take(&mut *self.sources.lock().expect("the label sources"));
-        let building_rise = self.building_rise.lock().expect("the building rise").clone();
+        let roofs = self.roofs.lock().expect("the roofs").clone();
         let ground = context.ground.map(|ground| ground.lock().expect("the ground heights"));
         let view = context.view;
         let presentation = &view.presentation;
@@ -404,7 +404,7 @@ impl RenderSubsystem for ScreenLabelSubsystem {
             time_seconds: context.time_seconds,
             flat_render_state: presentation.flat,
             globe: presentation.globe,
-            building_rise: &building_rise,
+            roofs: &roofs,
             ground: ground.as_deref(),
         };
         self.prepare.update(&input);

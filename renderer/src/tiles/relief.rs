@@ -34,7 +34,7 @@ use crate::relief::store::{GroundReliefURLTerrainSource, TerrainDemandRequest};
 use crate::relief::{KeySet, tile_key, tile_parent_at};
 use crate::settings::MapSettings;
 use crate::tiles::buildings::{self, BuildingLayouts};
-use crate::tiles::loader::{GroundFlatteningSettings, TileKey, TileLoader};
+use crate::tiles::loader::{GroundFlatteningSettings, TileLoader};
 use crate::tiles::pipelines::{GRID_VERTEX, ReliefPipelines, TileLayouts};
 use crate::tiles::raster::RasterPipelines;
 use crate::vulkan::passes::{FramePass, Subpass};
@@ -45,8 +45,8 @@ use crate::vulkan::{Buffer, Device, Frame, Group, GroupLayout, Pipeline, Pipelin
 
 type Runtime = GroundReliefRuntime<GroundReliefVulkanTextures, GroundReliefURLTerrainSource>;
 
-/// What names a tile's lifts: its key and its place among the tiles that landed.
-pub type LiftKey = (TileKey, u64);
+/// What names a building tile's lifts: its id (`BuildingTile::id`).
+pub type LiftKey = u64;
 
 /// The depth bias the terrain casts with, by its slope and in steps of the
 /// light's depth (`GroundReliefShadowCasterSubsystem.slopeDepthBias`, 4

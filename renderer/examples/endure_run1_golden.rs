@@ -166,11 +166,14 @@ fn load_prepared_tiles(engine: &mut MapEngine, bundle_dir: &Path) -> Vec<(String
 }
 
 fn day_env() -> EndureEnvironmentConfig {
+    // Exact `20261216_203429Z` Core reference day lighting (`cameras_v5_vs_v6.json`):
+    // sunDir = [-0.26, 0.558, 0.788] (NW sun, 205 deg az / 52 deg alt),
+    // sunColor = [1.0, 0.96, 0.90] * sunIntensity (1.15),
+    // ambientColor = [0.46, 0.56, 0.72] * ambientIntensity (0.48).
     EndureEnvironmentConfig {
-        // Z-up (+X east, +Y north, +Z up) equivalent of Swift's Y-up (0.45, 0.78, 0.43) sun.
-        sun_dir: [0.45, -0.43, 0.78],
-        sun_color: [1.0, 0.96, 0.90],
-        ambient_color: [0.46, 0.56, 0.72],
+        sun_dir: [-0.26, 0.558, 0.788],
+        sun_color: [1.0 * 1.15, 0.96 * 1.15, 0.90 * 1.15],
+        ambient_color: [0.46 * 0.48, 0.56 * 0.48, 0.72 * 0.48],
         fog_color: [0.76, 0.84, 0.92],
         fog_near_m: 800.0,
         fog_far_m: 4800.0,
@@ -182,10 +185,14 @@ fn day_env() -> EndureEnvironmentConfig {
 }
 
 fn night_env() -> EndureEnvironmentConfig {
+    // Exact `20261216_203429Z` Core reference night lighting (`cameras_v5_vs_v6.json`):
+    // sunDir = [-0.42, 0.35, 0.84],
+    // sunColor = [0.32, 0.42, 0.64] * sunIntensity (0.34),
+    // ambientColor = [0.15, 0.19, 0.28] * ambientIntensity (0.32).
     EndureEnvironmentConfig {
         sun_dir: [-0.42, 0.35, 0.84],
-        sun_color: [0.32, 0.42, 0.64],
-        ambient_color: [0.15, 0.19, 0.28],
+        sun_color: [0.32 * 0.34, 0.42 * 0.34, 0.64 * 0.34],
+        ambient_color: [0.15 * 0.32, 0.19 * 0.32, 0.28 * 0.32],
         fog_color: [0.05, 0.07, 0.13],
         fog_near_m: 650.0,
         fog_far_m: 3800.0,
@@ -247,21 +254,34 @@ fn main() {
     let palette_path = PathBuf::from(opt("--palette").expect("--palette required"));
     let facade_path = PathBuf::from(opt("--facade").expect("--facade required"));
     let stanford_bundle = PathBuf::from(opt("--stanford-bundle").expect("--stanford-bundle required"));
+    let stanford_night_bundle = opt("--stanford-night-bundle").map(PathBuf::from).unwrap_or_else(|| stanford_bundle.clone());
     let mv_bundle = PathBuf::from(opt("--mv-bundle").expect("--mv-bundle required"));
     let sf_fs35_bundle = opt("--sf-fs35-bundle").map(PathBuf::from);
 
     let (width, height) = (640u32, 400u32);
+    let trees = map_renderer::tiles::trees::TreeAssets::new(
+        [
+            (map_renderer::tiles::trees::TreeKind::Broadleaf, Arc::from(map_assets::TREE_MODEL.bytes)),
+            (map_renderer::tiles::trees::TreeKind::Palm, Arc::from(map_assets::PALM_TREE_MODEL.bytes)),
+            (map_renderer::tiles::trees::TreeKind::Conifer, Arc::from(map_assets::CONIFER_TREE_MODEL.bytes)),
+            (map_renderer::tiles::trees::TreeKind::UmbrellaPine, Arc::from(map_assets::UMBRELLA_PINE_TREE_MODEL.bytes)),
+            (map_renderer::tiles::trees::TreeKind::Acacia, Arc::from(map_assets::ACACIA_TREE_MODEL.bytes)),
+        ],
+        Some(Arc::from(map_assets::TREE_ZONES.bytes)),
+    );
     let tiles = TileSettings {
         loader_threads: Some(4),
-        ..TileSettings::new(None).with_overview(Arc::from(map_assets::OVERVIEW.bytes)).with_tree_model(Arc::from(map_assets::TREE_MODEL.bytes))
+        ..TileSettings::new(None).with_overview(Arc::from(map_assets::OVERVIEW.bytes)).with_trees(trees)
     };
 
     let make_settings = |night: bool, tmpl: &Option<String>, dem: &Option<String>| {
         let mut s = if night { MapSettings::night("en") } else { MapSettings::day("en") };
         if let Some(t) = tmpl {
             s.tile_source = TileArchiveLocation::Addresses { template: t.clone(), max_zoom: 15 };
+            s.building_tiles.source = Some(map_renderer::versioned_tiles::source::Location::Addresses(t.clone()));
         } else {
             s.tile_source = TileArchiveLocation::File(PathBuf::from("no-archive.pmtiles").into());
+            s.building_tiles.source = None;
         }
         if let Some(dir) = dem {
             s.ground_relief.is_enabled = true;
@@ -294,10 +314,10 @@ fn main() {
     let sb_day = settle_render(&mut day_engine, false, "stanford_barn_day");
     save_png_rgba(&out_dir.join("android_stanford_barn_day.png"), width, height, &sb_day);
 
-    // Separate night-styled engine for true night basemap + night procedural building shader!
+    // Separate night-styled engine for true night basemap + night (dark_mode=true, row 8) procedural buildings!
     let mut sb_night_engine = MapEngine::offscreen(width, height, &tiles, &make_settings(true, &tile_template, &terrarium_dir)).expect("Vulkan sb night engine");
     sb_night_engine.set_procedural_building_textures(&pal_rgba, pal_w, pal_h, &fac_rgba, fac_w, fac_h).expect("textures sb night");
-    let _ = load_prepared_tiles(&mut sb_night_engine, &stanford_bundle);
+    let _ = load_prepared_tiles(&mut sb_night_engine, &stanford_night_bundle);
     sb_night_engine.set_camera_position(37.437559, -122.173195, 18.5, 25.0_f64.to_radians(), 58.0_f64.to_radians()).expect("cam sb night");
     sb_night_engine.set_endure_environment(night_env());
     let sb_night = settle_render(&mut sb_night_engine, false, "stanford_barn_night");

@@ -255,9 +255,9 @@ class MainActivity : ComponentActivity() {
                         .groundRelief(isEnabled = relief)
                         // The grid, when it is on, is the tiles of one zoom.
                         .tileGridSettings(zoomRange = 14..14)
-                        // The Swift engine's README frames: the buildings risen at once from zoom 14, the names in English, the hosted model archive.
+                        // The Swift engine's README frames: the buildings raised, the names in English, the hosted model archive.
                         .let { settings -> archive?.let { settings.tileArchive(if (it.startsWith("asset:")) ImmersiveMapTileArchive.asset(it.removePrefix("asset:")) else ImmersiveMapTileArchive.file(File(it))) } ?: settings }
-                        .let { if (clean) it.mapTheme { flag("features.buildingExtrusion", true) }.buildingExtrusion(buildingsMinimumZoom = 14.0, riseSeconds = 0.0).labelSettings(language = "en").modelArchive(HOSTED_MODEL_ARCHIVE) else it }
+                        .let { if (clean) it.mapTheme { flag("features.buildingExtrusion", true) }.labelSettings(language = "en").modelArchive(HOSTED_MODEL_ARCHIVE) else it }
                 }
                 // Composables of the app's own over places of the map: each counts its taps.
                 val annotations = remember {

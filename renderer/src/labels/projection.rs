@@ -10,17 +10,17 @@
 //! world.
 //!
 //! The flat map and the globe through its unroll. On the flat map a label
-//! naming a building is lifted onto its roof, as far as the buildings drawn
-//! over it have risen (`BuildingRiseCoverage`). On the ground relief a label
+//! naming a building is lifted onto its roof, as far as the building drawn
+//! under it has risen (`BuildingRoofCoverage::roof_of_label`). On the ground relief a label
 //! stands on the ground of its tile as it is drawn (`GroundHeights::tile_lift`,
 //! the Swift `GroundReliefTileLift`), its roof over that.
 
+use map_frame::buildings::roofs::BuildingRoofCoverage;
 use map_geo::unroll;
 use map_geo::{FlatRenderState, GlobeUniform};
 
 use super::cache::{BaseLabelCache, record};
 use crate::relief::lifts::{GroundHeights, TileLift};
-use crate::tiles::buildings::BuildingRiseCoverage;
 
 /// What a projection reads of the frame.
 pub struct LabelProjectionFrame<'a> {
@@ -55,7 +55,7 @@ fn perspective_scale(focus_depth: f64, minimum: f64, clip_w: f64) -> f32 {
 }
 
 /// Projects the labels of `spans` on the flat map, on `ground` when the frame is on the relief.
-pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFrame, flat: &FlatRenderState, building_rise: &BuildingRiseCoverage, ground: Option<&GroundHeights>, spans: &[usize], out: &mut LabelProjectionOutputs) {
+pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFrame, flat: &FlatRenderState, roofs: &BuildingRoofCoverage, ground: Option<&GroundHeights>, spans: &[usize], out: &mut LabelProjectionOutputs) {
     let m = frame.projection_view;
     // The view depth of the point the camera looks at: the world origin.
     let focus_depth = m[15];
@@ -74,14 +74,12 @@ pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFr
             let (x, y) = (ox + u * size, oy + (1.0 - v) * size);
             // The relief under the label lifts it, roof or ground.
             let mut z = lifts.get(slot).copied().flatten().map_or(0.0, |lift| lift.world_units(u, v));
-            // A label naming a building stands on its roof, as far as the buildings drawn over it have risen.
-            // The roof is in the tile's 4096 units, the extrusion mesh's scale.
-            let roof = f64::from(cache.roof_height[index]);
-            let on_roof = cache.lifts_to_roof[index] && roof > 0.0 && !building_rise.is_empty();
-            if on_roof {
-                let tile = cache.records[slot].owner.tile;
-                z += roof * size / 4096.0 * building_rise.rise(tile, u, v);
-            }
+            // A label naming a building stands on its roof, as far as it has
+            // risen, in the tile's 4096 units: the extrusion mesh's scale.
+            let building = cache.building_feature_id[index];
+            let roof = if building == 0 { 0.0 } else { f64::from(roofs.roof_of_label(building, cache.records[slot].owner.tile, cache.uv[index])) };
+            let on_roof = roof > 0.0;
+            z += roof * size / 4096.0;
             out.on_roofs[index] = u8::from(on_roof);
             let cx = m[0] * x + m[4] * y + m[8] * z + m[12];
             let cy = m[1] * x + m[5] * y + m[9] * z + m[13];

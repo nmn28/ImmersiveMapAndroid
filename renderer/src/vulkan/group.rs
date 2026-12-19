@@ -27,6 +27,8 @@ pub enum Binding {
     Sampler,
     /// What an earlier subpass left at the fragment's own pixel.
     PassInput,
+    /// A place no shader reads, between ones they do.
+    Nothing,
 }
 
 impl Binding {
@@ -38,6 +40,7 @@ impl Binding {
             Binding::Image => vk::DescriptorType::SAMPLED_IMAGE,
             Binding::Sampler => vk::DescriptorType::SAMPLER,
             Binding::PassInput => vk::DescriptorType::INPUT_ATTACHMENT,
+            Binding::Nothing => unreachable!("a place nothing reads is in no set"),
         }
     }
 }
@@ -63,6 +66,7 @@ impl GroupLayout {
         let places: Vec<_> = bindings
             .iter()
             .enumerate()
+            .filter(|(_, binding)| **binding != Binding::Nothing)
             .map(|(place, binding)| {
                 let stages = if *binding == Binding::PassInput { vk::ShaderStageFlags::FRAGMENT } else { vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT };
                 vk::DescriptorSetLayoutBinding::default().binding(place as u32).descriptor_type(binding.kind()).descriptor_count(1).stage_flags(stages)
@@ -87,6 +91,8 @@ pub enum Resource<'a> {
     Span { buffer: &'a Buffer, offset: u64, size: u64 },
     Image(&'a Image),
     Sampler(&'a Sampler),
+    /// For a place of `Binding::Nothing`.
+    Nothing,
 }
 
 /// What a group reads, kept as long as the group is.
@@ -126,10 +132,11 @@ impl Group {
         let copies = if resources.iter().filter_map(buffer_of).any(|buffer| buffer.is_per_frame()) { FRAMES } else { 1 };
         let kept = resources
             .iter()
-            .map(|resource| match resource {
-                Resource::Buffer(buffer) | Resource::Span { buffer, .. } => Kept::Buffer { _buffer: (*buffer).clone() },
-                Resource::Image(image) => Kept::Image { _image: (*image).clone() },
-                Resource::Sampler(sampler) => Kept::Sampler { _sampler: (*sampler).clone() },
+            .filter_map(|resource| match resource {
+                Resource::Buffer(buffer) | Resource::Span { buffer, .. } => Some(Kept::Buffer { _buffer: (*buffer).clone() }),
+                Resource::Image(image) => Some(Kept::Image { _image: (*image).clone() }),
+                Resource::Sampler(sampler) => Some(Kept::Sampler { _sampler: (*sampler).clone() }),
+                Resource::Nothing => None,
             })
             .collect();
         let mut group = Inner { layout: layout.clone(), sets: Vec::with_capacity(copies), _kept: kept };
@@ -157,6 +164,7 @@ impl Group {
             let writes: Vec<_> = resources
                 .iter()
                 .enumerate()
+                .filter(|(_, resource)| !matches!(resource, Resource::Nothing))
                 .map(|(place, resource)| {
                     let write = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(place as u32).descriptor_type(layout.0.bindings[place].kind());
                     match resource {

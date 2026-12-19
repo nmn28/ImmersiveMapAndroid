@@ -94,18 +94,18 @@ val generateEngineBinding = tasks.register<Exec>("generateEngineBinding") {
 }
 
 // The core's assets the app ships (the overview archive of the globe, the
-// label atlases and the POI sprites, the tree model) and the day's and the night's style
+// label atlases and the POI sprites, the trees' models and zones) and the day's and the night's style
 // files, written from the core the engine is pinned to (`map-assets`,
 // `map-style-file`).
 val writeEngineAssets = tasks.register<Exec>("writeEngineAssets") {
-    description = "Writes the core's assets (the overview archive, the label images, the tree model, the style files) into the library's assets."
+    description = "Writes the core's assets (the overview archive, the label images, the trees' models and zones, the style files) into the library's assets."
     group = "build"
     workingDir = engineDirectory.asFile
     inputs.file(engineDirectory.file("Cargo.toml"))
     inputs.file(engineDirectory.file("Cargo.lock"))
     inputs.file(engineDirectory.file("engine-assets.rs"))
     outputs.files(
-        listOf("overview.pmtiles", "atlas.webp", "atlas.json", "atlas_thin.webp", "atlas_thin.json", "poi_sprites.webp", "poi_sprites.json", "tree_broadleaf.immtree", "day.imstyle", "night.imstyle")
+        listOf("overview.pmtiles", "atlas.webp", "atlas.json", "atlas_thin.webp", "atlas_thin.json", "poi_sprites.webp", "poi_sprites.json", "tree_broadleaf.immtree", "tree_palm.immtree", "tree_conifer.immtree", "tree_umbrella_pine.immtree", "tree_acacia.immtree", "tree_zones.imtz", "day.imstyle", "night.imstyle")
             .map { name -> engineAssets.map { it.file("immersivemap/$name") } },
     )
     environment("PATH", cargoPath)

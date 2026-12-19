@@ -30,9 +30,10 @@
 //! (`TileSettings::with_overview`), is laid into the tiles of zooms 0 to 7,
 //! and its credit joins the tile source's (`visible_credits`).
 //!
-//! On the plane, from the zoom the style file names, the buildings stand out of the
-//! ground (`tiles::buildings`), rising when they first show; their zoom and
-//! their rise are the scene's (`SceneSettings::extrusion`), and the host
+//! On the plane, from zoom 13 on, the buildings come in tiles of their own
+//! (`tiles::building_tiles`), from the source the style file names. From
+//! the zoom it names they stand out of the ground, rising when they first
+//! show. Their zoom and their rise are the scene's (`SceneSettings::extrusion`), and the host
 //! keeps drawing while they rise (`is_fading`).
 
 use std::sync::Arc;
@@ -82,6 +83,7 @@ use crate::tiles::loader::{LabelSettings, ParseSettings, TileLoader};
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use crate::tiles::source::{TileAddresses, TileSource};
 use crate::tiles::gpu::TileMaker;
+use crate::tiles::trees::TreeAssets;
 use crate::tiles::subsystem::{FlatTilesLayouts, FlatTilesSubsystem, TileStats};
 
 /// The credit the hosted archive's tiles require: OpenStreetMap data, under
@@ -158,9 +160,9 @@ pub struct TileSettings {
     /// ships it, or `None` for a host that ships none: the overview zooms
     /// then draw the tiles' own land cover, with no credit for it.
     pub overview_archive: Option<Arc<[u8]>>,
-    /// The tree model the host ships (`map_assets::TREE_MODEL`), or `None`
-    /// for a map without trees.
-    pub tree_model: Option<Arc<[u8]>>,
+    /// The tree models the host ships and the table of where each grows,
+    /// none for a map without trees.
+    pub trees: TreeAssets,
     /// The label images the host ships (`map_assets::TEXT_ATLAS`,
     /// `THIN_TEXT_ATLAS`, `POI_SPRITES`), or `None` for a map without
     /// labels: with them the tiles lay their labels out and the map draws
@@ -183,7 +185,7 @@ impl std::fmt::Debug for TileSettings {
             .field("cache_dir", &self.cache_dir)
             .field("loader_threads", &self.loader_threads)
             .field("overview_archive", &self.overview_archive.as_ref().map(|bytes| format!("{} bytes", bytes.len())))
-            .field("tree_model", &self.tree_model.as_ref().map(|bytes| format!("{} bytes", bytes.len())))
+            .field("trees", &self.trees)
             .field("label_images", &self.label_images)
             .field("system_fonts", &self.system_fonts.as_ref().map(|fonts| fonts.identity()))
             .field("attribution", &self.attribution)
@@ -196,7 +198,7 @@ impl TileSettings {
     /// yet: no overview, no trees, no labels. The credit is the hosted
     /// tiles'.
     pub fn new(cache_dir: Option<std::path::PathBuf>) -> TileSettings {
-        TileSettings { cache_dir, loader_threads: None, overview_archive: None, tree_model: None, label_images: None, system_fonts: None, attribution: hosted_attribution() }
+        TileSettings { cache_dir, loader_threads: None, overview_archive: None, trees: TreeAssets::default(), label_images: None, system_fonts: None, attribution: hosted_attribution() }
     }
 
     /// The same tiles with the overview the host ships laid in.
@@ -205,9 +207,9 @@ impl TileSettings {
         self
     }
 
-    /// The same tiles with the trees of the woods and the parks, drawn with the model the host ships.
-    pub fn with_tree_model(mut self, model: Arc<[u8]>) -> TileSettings {
-        self.tree_model = Some(model);
+    /// The same tiles with the trees of the woods and the parks, drawn with the models the host ships.
+    pub fn with_trees(mut self, trees: TreeAssets) -> TileSettings {
+        self.trees = trees;
         self
     }
 
@@ -629,15 +631,15 @@ impl MapEngine {
         let loader = tiles.loader(settings, text, layouts.maker(&device));
         let scene = settings.scene.clone();
         let sources = SharedLabelSources::default();
-        let building_rise = crate::tiles::buildings::SharedBuildingRise::default();
+        let roofs = crate::tiles::buildings::SharedRoofs::default();
         let shadow_targets = ShadowTargets::new(&device)?;
         // Beside one another: with no file of pipelines yet, making them is the long part of the first launch.
         let (coverage_grid, starfield, horizon, screen_labels, flat_tiles) = std::thread::scope(|scope| {
             let coverage_grid = scope.spawn(|| CoverageGridSubsystem::new(&device, pass));
             let starfield = scope.spawn(|| StarfieldSubsystem::new(&device, pass, &scene));
             let horizon = scope.spawn(|| HorizonSubsystem::new(&device, pass, &scene, settings.presentation));
-            let labels = label_atlases.clone().map(|atlases| scope.spawn(|| ScreenLabelSubsystem::new(&device, pass, atlases, sources.clone(), building_rise.clone(), settings.label_base)));
-            let flat_tiles = FlatTilesSubsystem::new(&device, pass, &shadow_targets, layouts, loader, tiles.tree_model.as_deref(), settings);
+            let labels = label_atlases.clone().map(|atlases| scope.spawn(|| ScreenLabelSubsystem::new(&device, pass, atlases, sources.clone(), roofs.clone(), settings.label_base)));
+            let flat_tiles = FlatTilesSubsystem::new(&device, pass, &shadow_targets, layouts, loader, tiles, settings);
             (made(coverage_grid), made(starfield), made(horizon), labels.map(made), flat_tiles)
         });
         let (coverage_grid, starfield, horizon, mut screen_labels, mut flat_tiles) = (coverage_grid?, starfield?, horizon?, screen_labels.transpose()?, flat_tiles?);
@@ -646,7 +648,7 @@ impl MapEngine {
         let mut surface_labels = None;
         if let Some(atlases) = label_atlases {
             flat_tiles.share_label_sources(sources.clone());
-            flat_tiles.share_building_rise(building_rise);
+            flat_tiles.share_roofs(roofs);
             if let Some(atlas) = system_glyphs {
                 flat_tiles.use_system_glyphs(atlas);
             }
@@ -908,6 +910,7 @@ impl MapEngine {
         if let Some(grid) = &mut self.tile_grid {
             grid.set_settings(&self.tile_grid_settings);
         }
+        self.flat_tiles.set_building_tiles(&settings.building_tiles);
         self.model_archive = settings.model_archive.clone();
         if let Some(tiles) = &mut self.model_tiles {
             tiles.set_settings(&self.model_archive, self.scene.extrusion.rise_seconds);
@@ -1166,8 +1169,9 @@ impl MapEngine {
         self.model_tiles.as_ref().map_or(0, ModelTilesSubsystem::pending)
     }
 
-    /// Lets go of the models and the model tiles the last frame did not draw: the system is short of memory.
+    /// Lets go of the models, the model tiles and the building tiles the last frame did not draw: the system is short of memory.
     pub fn trim_models(&mut self) {
+        self.flat_tiles.trim_buildings();
         if let Some(models) = &mut self.scene_models {
             models.trim();
         }
@@ -1189,7 +1193,20 @@ impl MapEngine {
         }
         let casters = self.flat_tiles.share_casters();
         let (cache_dir, clears) = self.model_cache.clone();
-        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.standing_bindings(), casters, self.flat_tiles.replaced_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
+        match ModelTilesSubsystem::new(
+            &self.device,
+            self.output.pass(),
+            self.shadow_targets.caster_pass(),
+            self.flat_tiles.standing_bindings(),
+            casters,
+            self.flat_tiles.drawn_models(),
+            self.flat_tiles.standing_buildings(),
+            self.flat_tiles.replaced_buildings(),
+            &self.model_archive,
+            self.scene.extrusion.rise_seconds,
+            cache_dir,
+            clears,
+        ) {
             Ok(mut made) => {
                 made.set_landmark_archive(self.landmark_archive_url.clone());
                 made.set_night_factor(self.endure_env.night);
@@ -2251,7 +2268,8 @@ impl MapEngine {
         if let Some(endure) = &mut self.endure {
             subsystems.push(endure);
         }
-        subsystems.extend::<[&mut dyn RenderSubsystem; 3]>([&mut self.flat_tiles, &mut self.ground_shadow_mask, &mut self.horizon]);
+        // The mask's triangle before the tiles, whose trees lay their shadows over it.
+        subsystems.extend::<[&mut dyn RenderSubsystem; 3]>([&mut self.ground_shadow_mask, &mut self.flat_tiles, &mut self.horizon]);
         // After the tiles, which hand it the frame's label sources as they plan.
         if labels_enabled && let Some(labels) = &mut self.screen_labels {
             subsystems.push(labels);

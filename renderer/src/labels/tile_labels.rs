@@ -29,9 +29,8 @@ pub struct TileTextLabels {
     pub count: usize,
     /// The anchor as a share of the tile, (0, 0) north-west.
     pub uv: Vec<[f32; 2]>,
-    /// The roof over the anchor in tile units (a 4096 extent), zero on open ground.
-    pub roof_height: Vec<f32>,
-    pub lifts_to_roof: Vec<bool>,
+    /// The element whose building the label stands on, 0 for a label on the ground.
+    pub building_feature_id: Vec<u64>,
     /// The collision box in layout points.
     pub size_points: Vec<[f32; 2]>,
     pub ranks: BaseLabelRanks,
@@ -56,8 +55,7 @@ impl TileTextLabels {
         TileTextLabels {
             count: inputs.len(),
             uv: inputs.iter().map(|input| input.uv).collect(),
-            roof_height: inputs.iter().map(|input| input.roof_height).collect(),
-            lifts_to_roof: inputs.iter().map(|input| input.lifts_to_roof).collect(),
+            building_feature_id: inputs.iter().map(|input| input.building_feature_id).collect(),
             size_points: inputs.iter().map(|input| input.label_size_points).collect(),
             keys: inputs.iter().map(|input| input.key).collect(),
             min_camera_zoom: inputs.iter().map(|input| input.min_camera_zoom).collect(),
@@ -89,7 +87,7 @@ pub struct LabelRuns {
 
 impl LabelRuns {
     /// The label slots of an arena, which follow its `first_slot` spans of
-    /// geometry, buildings and trees, checked against what the metadata says
+    /// geometry and trees, checked against what the metadata says
     /// of them: whole vertices in every slot and one run per run style.
     pub fn read(spans: &[ArenaSpan], first_slot: usize, counts: &TextRunCounts, text: &TextLabelSetMeta) -> Result<LabelRuns, String> {
         let run_count = counts.glyph_run_count + counts.poi_icon_run_count + counts.route_shield_run_count;

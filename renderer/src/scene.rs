@@ -106,11 +106,12 @@ pub struct GroundFogSettings {
     pub base_altitude_meters: f64,
 }
 
-/// The extruded buildings of the flat map (the web's `ExtrusionSettings`).
+/// The buildings of the flat map (the web's `ExtrusionSettings`), which come
+/// in tiles of their own from zoom 13 on (`BuildingTilesSettings`).
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtrusionSettings {
-    /// The camera zoom the buildings stand from. Infinity draws none.
+    /// The camera zoom the buildings stand from, short of it they lie flat. Infinity stands none.
     pub buildings_minimum_zoom: f64,
     /// How long a tile's buildings take to rise out of the ground, from the
     /// frame they first draw in. Zero stands them up at once.
@@ -118,9 +119,8 @@ pub struct ExtrusionSettings {
 }
 
 /// The trees of the woods and the parks on the flat map (the web's
-/// `TreeSettings`): they stand with the buildings, from the tiles the
-/// buildings draw from, and need the tree model the host ships
-/// (`TileSettings::with_tree_model`).
+/// `TreeSettings`): they stand in the map's tiles from zoom 14 on, and need
+/// the tree models the host ships (`TileSettings::with_trees`).
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeSettings {

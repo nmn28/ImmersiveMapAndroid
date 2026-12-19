@@ -12,27 +12,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// A model tile: x east, y south, as the map's tiles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Tile {
-    pub z: i32,
-    pub x: i32,
-    pub y: i32,
-}
-
-impl Tile {
-    /// The tile of `zoom` this one lies in, `None` for a finer zoom.
-    pub fn parent_at(self, zoom: i32) -> Option<Tile> {
-        let shift = self.z - zoom;
-        (0..32).contains(&shift).then(|| Tile { z: zoom, x: self.x >> shift, y: self.y >> shift })
-    }
-
-    /// Whether one of the two holds the other.
-    pub fn shares_ground_with(self, other: Tile) -> bool {
-        let (coarse, fine) = if self.z <= other.z { (self, other) } else { (other, self) };
-        fine.parent_at(coarse.z) == Some(coarse)
-    }
-}
+pub use crate::versioned_tiles::Tile;
+use crate::versioned_tiles::tile_over;
 
 /// A model tile in one copy of the world: the flat map repeats in x, and a
 /// tile draws in the copy the view is over.
@@ -130,7 +111,7 @@ pub fn wanted_tiles(visible: impl Iterator<Item = VisibleTile>, zoom: i32, base_
     };
     for VisibleTile { tile, wrap } in visible {
         if tile.z >= zoom {
-            if let Some(parent) = tile.parent_at(zoom) {
+            if let Some(parent) = tile_over(tile, zoom) {
                 add(WantedTile { tile: parent, wrap }, out);
             }
         } else if tile.z >= base_map_zoom {
@@ -211,7 +192,7 @@ pub fn landmark_horizon_tiles(center_lat_deg: f64, center_lon_deg: f64, world_wr
             wrap += 1;
         }
         let candidate = WantedTile { tile: Tile { z, x: x as i32, y: y as i32 }, wrap };
-        if near_wanted.iter().any(|near| near.wrap == candidate.wrap && near.tile.shares_ground_with(candidate.tile)) {
+        if near_wanted.iter().any(|near| near.wrap == candidate.wrap && crate::versioned_tiles::share_ground(near.tile, candidate.tile)) {
             continue;
         }
         if seen.insert(candidate) {
@@ -237,7 +218,7 @@ pub enum TileState {
 pub struct Plan {
     /// The tiles to draw, of the wanted level or standing in for it.
     pub drawn: Vec<WantedTile>,
-    /// The wanted tiles on their way that nothing stands in for: the map's buildings there wait for them.
+    /// The wanted tiles on their way that nothing stands in for.
     pub waiting: HashSet<Tile>,
 }
 
@@ -245,7 +226,7 @@ fn groups(tiles: &[WantedTile], zoom: i32) -> Vec<(WantedTile, Vec<WantedTile>)>
     let mut order: Vec<(WantedTile, Vec<WantedTile>)> = Vec::new();
     let mut places: HashMap<WantedTile, usize> = HashMap::new();
     for tile in tiles {
-        let Some(parent) = tile.tile.parent_at(zoom) else { continue };
+        let Some(parent) = tile_over(tile.tile, zoom) else { continue };
         let key = WantedTile { tile: parent, wrap: tile.wrap };
         let place = *places.entry(key).or_insert_with(|| {
             order.push((key, Vec::new()));
@@ -308,7 +289,7 @@ impl<S: Fn(Tile) -> TileState, H: FnMut(Tile) -> bool> Planner<'_, S, H> {
         }
         // The tile on screen stays. A finer one on screen under it stays
         // too, the coarser standing in only on ground nothing was shown on.
-        let shown_under = || self.shown.iter().any(|tile| tile.wrap == node.wrap && tile.tile.z > node.tile.z && tile.tile.parent_at(node.tile.z) == Some(node.tile));
+        let shown_under = || self.shown.iter().any(|tile| tile.wrap == node.wrap && tile.tile.z > node.tile.z && tile_over(tile.tile, node.tile.z) == Some(node.tile));
         if (self.shown.contains(&node) || !shown_under()) && (self.hold_if_loaded)(node.tile) {
             self.plan.drawn.push(node);
             return;
@@ -337,7 +318,7 @@ pub fn plan(wanted: &[WantedTile], state: impl Fn(Tile) -> TileState, hold_if_lo
 mod tests {
     use super::*;
 
-    const ZOOMS: DetailZooms = DetailZooms { minimum_zoom: 14.0, medium_detail_zoom: 15.0, high_detail_zoom: 16.0, detail_switch_margin: 0.15 };
+    const ZOOMS: DetailZooms = DetailZooms { minimum_zoom: 13.0, medium_detail_zoom: 15.0, high_detail_zoom: 16.0, detail_switch_margin: 0.15 };
 
     fn tile(z: i32, x: i32, y: i32) -> Tile {
         Tile { z, x, y }
@@ -390,6 +371,17 @@ mod tests {
         assert_eq!(out.len(), 6);
     }
 
+    /// The models begin at camera zoom 13, whose map tiles lie over four model tiles of 14 each.
+    #[test]
+    fn a_camera_at_thirteen_shows_the_models_of_fourteen() {
+        let level = detail(13.0, None, &ZOOMS);
+        assert_eq!(tile_zoom(level, &HashSet::new()), Some(14));
+        let mut out = Vec::new();
+        wanted_tiles([VisibleTile { tile: tile(13, 50, 60), wrap: 0 }].into_iter(), 14, 13, &mut out);
+        assert_eq!(&out[..4], [wanted(14, 100, 120), wanted(14, 101, 120), wanted(14, 100, 121), wanted(14, 101, 121)]);
+        assert_eq!(plan(&out[..4], |_| TileState::Ready, |_| false, &HashSet::new()).drawn, out[..4]);
+    }
+
     #[test]
     fn a_ready_tile_draws_and_a_pending_one_waits() {
         let state = |tile: Tile| if tile.x == 1 { TileState::Pending } else if tile.x == 2 { TileState::Absent } else { TileState::Ready };
@@ -426,13 +418,5 @@ mod tests {
         let plan = plan(&fine, state, |tile| tile.z == 14, &shown);
         assert_eq!(plan.drawn, [wanted(15, 0, 0), wanted(15, 1, 0)]);
         assert_eq!(plan.waiting, [tile(15, 0, 1)].into_iter().collect());
-    }
-
-    #[test]
-    fn tiles_share_ground_when_one_holds_the_other() {
-        assert!(tile(14, 1, 1).shares_ground_with(tile(16, 5, 6)));
-        assert!(tile(16, 5, 6).shares_ground_with(tile(14, 1, 1)));
-        assert!(!tile(14, 1, 1).shares_ground_with(tile(16, 8, 6)));
-        assert!(tile(14, 1, 1).shares_ground_with(tile(14, 1, 1)));
     }
 }

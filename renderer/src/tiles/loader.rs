@@ -224,11 +224,10 @@ pub struct TileLoader {
 /// Cyrillic, or every script of the system's fonts) in the settings'
 /// language when there is a layout and the settings say, the ground
 /// flattened as they say, or from the relief's tile zoom with the relief on.
-/// The buildings are extruded from `buildings::MINIMUM_SOURCE_ZOOM`, and a
-/// tile coarser than `deepest_zoom`, the tileset's deepest, keeps them by
-/// quarters, its merged buildings standing as groups (the web's
-/// `buildingDeepestSourceZoom`). The trees stand from the buildings' zoom,
-/// as many a tile as the settings say.
+/// The trees stand from `tile_parse::trees::COARSEST_ZOOM`, as many a tile as the settings say,
+/// and a tile coarser than `deepest_zoom`, the tileset's deepest, keeps them
+/// by quarters. The buildings from zoom 13 on are in no tile of the map's
+/// (`building_tiles`).
 fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom: i32) -> TileMvtParser {
     let text = text.filter(|_| settings.labels.is_prepared);
     let labels = text.is_some();
@@ -237,7 +236,7 @@ fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom
     let decisions = TileLabelDecisions::new(runtime.style.as_ref(), coverage, &settings.labels.language, settings.labels.fallback_policy);
     let flattening = &settings.ground_flattening;
     let options = TileParseOptions {
-        building_deepest_source_zoom: Some(deepest_zoom),
+        deepest_source_zoom: Some(deepest_zoom),
         // Without a zoom of its own the flattening is the deepest tiles': the ones the camera stands among.
         // On the relief the ground rises from the relief's zoom, which a tileset stopping short of it flattens from its deepest.
         ground_flattening_from_tile_zoom: match settings.ground_relief_tile_zoom {
@@ -247,9 +246,9 @@ fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom
         ground_relief_enabled: settings.ground_relief_tile_zoom.is_some(),
         ground_flattening_grid: flattening.grid.clamp(*TileParseOptions::GROUND_FLATTENING_GRID_RANGE.start(), *TileParseOptions::GROUND_FLATTENING_GRID_RANGE.end()),
         ground_flattening_grid_by_tile_zoom: flattening.grid_by_tile_zoom.iter().map(|(&zoom, &grid)| (zoom, grid.clamp(*TileParseOptions::GROUND_FLATTENING_GRID_RANGE.start(), *TileParseOptions::GROUND_FLATTENING_GRID_RANGE.end()))).collect(),
-        tree_minimum_source_zoom: (settings.trees_maximum_per_tile > 0).then_some(super::buildings::MINIMUM_SOURCE_ZOOM),
+        tree_minimum_source_zoom: (settings.trees_maximum_per_tile > 0).then_some(tile_parse::trees::COARSEST_ZOOM),
         tree_maximum_per_tile: settings.trees_maximum_per_tile.max(0),
-        ..TileParseOptions::basic(labels, super::buildings::MINIMUM_SOURCE_ZOOM)
+        ..TileParseOptions::basic(labels)
     };
     TileMvtParser::with_text_layout(runtime, decisions, options, text.cloned().unwrap_or_else(text_layout::bundled))
 }
@@ -266,9 +265,9 @@ pub fn label_opacity(style: &ProtomapsBasemapMapStyle) -> map_style::style::Labe
     style.theme.label_opacity.clone()
 }
 
-/// The style's tree colours, which the trees' frame reads.
-pub fn tree_palette(style: &ProtomapsBasemapMapStyle) -> map_style::style::TreePalette {
-    style.theme.tree_palette()
+/// The style's colours of each kind of tree, in the kinds' order (`TreeKind::ALL`).
+pub fn tree_palettes(style: &ProtomapsBasemapMapStyle) -> [map_style::style::TreePalette; map_style::style::TreeKind::ALL.len()] {
+    map_style::style::TreeKind::ALL.map(|kind| style.theme.tree_palette(kind))
 }
 
 /// The tile read and parsed, or what became of it instead.

@@ -80,9 +80,8 @@ pub struct LabelFrameInput<'a> {
     pub time_seconds: f64,
     pub flat_render_state: FlatRenderState,
     pub globe: GlobeUniform,
-    /// How far the buildings over each point have risen: the labels on the
-    /// roofs stand on them (`BuildingRiseCoverage`).
-    pub building_rise: &'a crate::tiles::buildings::BuildingRiseCoverage,
+    /// The roofs of the buildings the frame draws, as far as they have risen: the labels on them stand there.
+    pub roofs: &'a crate::tiles::buildings::FrameRoofs,
     /// The ground relief of a map with it on (`ground` reads it while the
     /// flat map is on it): the anchors and the road paths ride the ground of their tile.
     pub ground: Option<&'a GroundHeights>,
@@ -128,7 +127,7 @@ fn camera_fingerprint(frame: &LabelFrameInput) -> CameraFingerprint {
         frame.globe.pan_x,
         frame.globe.pan_y,
         // The labels on the roofs rise with the buildings.
-        frame.building_rise.signature(),
+        (frame.roofs.signature >> 12) as f64,
         frame.flat_render_state.render_map_size,
         // The labels on the relief are placed again when its terrain, its datum or its rise changes.
         frame.ground().map_or(0.0, |ground| (ground.signature() >> 12) as f64),
@@ -484,7 +483,7 @@ impl BaseLabelPrepare {
         };
         let mut out = LabelProjectionOutputs { horizon_visible: &mut self.horizon_visible, perspective_scales: &mut self.perspective_scales, anchors: &mut self.anchors, on_roofs: &mut self.on_roofs };
         if frame.flat {
-            project_flat_labels(&mut self.cache, &projection, &frame.flat_render_state, frame.building_rise, frame.ground(), spans, &mut out);
+            project_flat_labels(&mut self.cache, &projection, &frame.flat_render_state, &frame.roofs.coverage, frame.ground(), spans, &mut out);
         } else {
             // The sphere's frame constants; its world matrix does not depend on the camera.
             let constants = GlobeFrameConstants::new(&frame.globe, &map_geo::matrix::IDENTITY);

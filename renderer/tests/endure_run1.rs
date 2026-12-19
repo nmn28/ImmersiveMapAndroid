@@ -25,6 +25,7 @@ use map_renderer::endure::{
     EndurePickKind, mercator_tile_size_meters, validate_procedural_building_buffer,
 };
 use map_renderer::model_tiles::is_landmark_model_id;
+use map_renderer::tiles::trees::{TreeAssets, TreeKind};
 use map_renderer::{EngineError, MapEngine, MapSettings, TileArchiveLocation, TileSettings};
 use model_tile::writer::{Model, ModelTile, Texture};
 use model_tile::{ModelTileContents, ModelTileElement, ModelTileVertex, ReplacedBuilding};
@@ -35,7 +36,8 @@ const WALL_ASTC_BLOCK: [u8; 16] = [
 ];
 
 fn offscreen_engine(width: u32, height: u32, settings: &MapSettings) -> Option<MapEngine> {
-    let tiles = TileSettings { loader_threads: Some(2), ..TileSettings::new(None).with_tree_model(Arc::from(map_assets::TREE_MODEL.bytes)) };
+    let trees = TreeAssets::new([(TreeKind::Broadleaf, Arc::from(map_assets::TREE_MODEL.bytes))], None);
+    let tiles = TileSettings { loader_threads: Some(2), ..TileSettings::new(None).with_trees(trees) };
     match MapEngine::offscreen(width, height, &tiles, settings) {
         Ok(engine) => Some(engine),
         Err(EngineError::NoDevice(why)) => {
@@ -50,6 +52,7 @@ fn day_settings() -> MapSettings {
     let mut settings = MapSettings::day("en");
     settings.tile_source = TileArchiveLocation::File(PathBuf::from("no-archive.pmtiles").into());
     settings.model_archive.archive_url = None;
+    settings.building_tiles.source = None;
     settings.scene.extrusion.rise_seconds = 0.0;
     settings
 }

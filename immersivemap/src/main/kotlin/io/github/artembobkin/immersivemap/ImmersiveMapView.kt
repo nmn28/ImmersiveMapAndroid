@@ -1162,7 +1162,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             } else {
                 ImmersiveMapEngine(
                     window, context.cacheDir.absolutePath, surfaceWidth, surfaceHeight, density, bytes, systemLanguage(),
-                    OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModel.read(context),
+                    OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModels.read(context),
                 )
             }
         } catch (failure: MapEngineException) {

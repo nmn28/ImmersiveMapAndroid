@@ -5,8 +5,8 @@
 //! arena the core wrote (every GPU-bound array of the tile in one blob, in
 //! the canonical slot order, each span 256-byte aligned) in one buffer, and
 //! the views the drawers read: the ground, the road buckets and the bridge
-//! overlay, each with its style tables bound as storage, and the extruded
-//! buildings with theirs.
+//! overlay, each with its style tables bound as storage, and the trees. The
+//! buildings are not in it: they come in tiles of their own (`building_tiles`).
 //!
 //! The thread that parsed the tile makes it (`TileMaker`): the phone's one
 //! memory is written from there, and the thread that draws the frames is
@@ -27,6 +27,8 @@ pub const ROAD_ROLES: usize = 5;
 /// The geometry layers: the ground, the road buckets, the bridge overlay.
 const GEOMETRY_LAYERS: usize = 1 + ROAD_STRUCTURES * ROAD_ROLES + 1;
 const SPANS_PER_LAYER: usize = 5;
+/// The trees' span follows the geometry layers'.
+const TREES_SPAN: usize = GEOMETRY_LAYERS * SPANS_PER_LAYER;
 /// Byte strides of the style tables (`ArenaStride`).
 const POLYGON_STYLE_BYTES: usize = map_style::style::TilePolygonStyle::BYTES;
 const ZOOM_FADE_BYTES: usize = 8;
@@ -102,36 +104,6 @@ impl GpuGeometryLayer {
     }
 }
 
-/// The tile's extruded buildings (`ExtrudedGeometry`): their vertices,
-/// indices and styles in the arena.
-pub struct ExtrudedGeometry {
-    /// Bytes into the arena: the vertices are bound from here, the first vertex 0.
-    pub vertex_offset: u64,
-    pub vertex_byte_count: u64,
-    /// The first index, in elements of `index_type`, and the count.
-    pub first_index: u32,
-    pub index_count: u32,
-    pub index_type: vk::IndexType,
-    /// The styles, one `vec4f` colour each, bound as storage.
-    pub styles: Group,
-    /// Where each quarter's indices start, the last the count: empty for a tile kept whole.
-    pub quarter_index_starts: Vec<u32>,
-    /// Each building's anchor by its ordinal, the middle of its footprint in
-    /// the tile's render units (y up, 0 to 4096): where the relief lifts it from.
-    pub anchors: Vec<[f32; 2]>,
-    /// Each building's indices (`TileBuildingRange`): its feature id, its
-    /// first index from `first_index` and its count, sorted by id then
-    /// start. What a model standing in for it leaves out (`hidden_buildings`).
-    pub building_ranges: Vec<(u64, u32, u32)>,
-}
-
-impl ExtrudedGeometry {
-    /// Whether the tile keeps its buildings by quarters, as a tile coarser than the tileset's deepest zoom does.
-    pub fn by_quarters(&self) -> bool {
-        self.quarter_index_starts.len() == crate::tiles::buildings::QUARTER_COUNT + 1
-    }
-}
-
 /// The tile's trees (`TreeInstances`): their instances in the arena, in
 /// quarters sorted by priority.
 pub struct TreeGeometry {
@@ -149,8 +121,6 @@ pub struct GpuTile {
     /// The road buckets in the arena's order: structure by structure, role by role.
     pub roads: Vec<GpuGeometryLayer>,
     pub bridge_overlay: GpuGeometryLayer,
-    /// `None` for a tile without buildings, or whose spans are not whole extruded vertices (an arena of another format).
-    pub extruded: Option<ExtrudedGeometry>,
     /// `None` for a tile without trees.
     pub trees: Option<TreeGeometry>,
     /// The tile's labels: their records, run styles and runs in the arena.
@@ -201,8 +171,8 @@ pub struct ArenaMismatch(pub String);
 
 /// Where a prepared tile's label vertices lie in its arena.
 pub fn label_runs(meta: &TileArenaMeta) -> Result<LabelRuns, String> {
-    // The label slots follow the geometry layers, the buildings' three spans and the trees'.
-    LabelRuns::read(&meta.spans, GEOMETRY_LAYERS * SPANS_PER_LAYER + 4, &meta.text_run_counts, &meta.labels.text)
+    // The label slots follow the geometry layers and the trees' span.
+    LabelRuns::read(&meta.spans, TREES_SPAN + 1, &meta.text_run_counts, &meta.labels.text)
 }
 
 impl From<VulkanError> for ArenaMismatch {
@@ -218,8 +188,6 @@ pub struct TileMaker {
     pub device: Arc<Device>,
     /// A layer's style tables (`TileLayouts::styles`).
     pub styles: GroupLayout,
-    /// The buildings' (`BuildingLayouts::styles`).
-    pub extruded_styles: GroupLayout,
 }
 
 impl TileMaker {
@@ -227,8 +195,8 @@ impl TileMaker {
     /// views. Fails when the spans do not fit the arena, or there is no
     /// memory for it: the tile is then taken as unreadable.
     pub fn make(&self, arena: &[u8], meta: TileArenaMeta) -> Result<GpuTile, ArenaMismatch> {
-        if meta.spans.len() < GEOMETRY_LAYERS * SPANS_PER_LAYER {
-            return Err(ArenaMismatch(format!("{} spans, fewer than the geometry layers' {}", meta.spans.len(), GEOMETRY_LAYERS * SPANS_PER_LAYER)));
+        if meta.spans.len() <= TREES_SPAN {
+            return Err(ArenaMismatch(format!("{} spans, fewer than the geometry layers' and the trees' {}", meta.spans.len(), TREES_SPAN + 1)));
         }
         for span in &meta.spans {
             if span.byte_offset % ARENA_SPAN_ALIGNMENT != 0 || span.byte_offset + span.byte_count > arena.len() {
@@ -268,34 +236,13 @@ impl TileMaker {
         let bridge_overlay = layers.pop().expect("the bridge overlay");
         let roads = layers.split_off(1);
         let ground = layers.pop().expect("the ground");
-        // The buildings' three spans follow the geometry layers.
-        let [vertices, indices, styles] = std::array::from_fn(|i| meta.spans[GEOMETRY_LAYERS * SPANS_PER_LAYER + i]);
-        let width = if indices.index_width == Some(2) { 2 } else { 4 };
-        let has_buildings = indices.element_count > 0 && styles.byte_count >= POLYGON_STYLE_BYTES && vertices.byte_count as u64 == vertices.element_count as u64 * crate::tiles::buildings::EXTRUDED_VERTEX_STRIDE && indices.byte_offset % width == 0;
-        let extruded = if has_buildings {
-            Some(ExtrudedGeometry {
-                vertex_offset: vertices.byte_offset as u64,
-                vertex_byte_count: vertices.byte_count as u64,
-                first_index: (indices.byte_offset / width) as u32,
-                index_count: indices.element_count as u32,
-                index_type: if width == 2 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 },
-                styles: Group::new(&self.extruded_styles, "extruded styles", &[Resource::Span { buffer: &buffer, offset: styles.byte_offset as u64, size: styles.byte_count as u64 }])?,
-                quarter_index_starts: meta.building_quarter_index_starts.clone(),
-                anchors: meta.building_anchors.clone(),
-                // The ids come as decimal strings, which a JS number could not hold.
-                building_ranges: meta.building_ranges.iter().filter_map(|(id, start, count)| Some((id.parse().ok()?, *start, *count))).collect(),
-            })
-        } else {
-            None
-        };
-        // The trees' span follows the buildings'.
-        let trees = meta.spans[GEOMETRY_LAYERS * SPANS_PER_LAYER + 3];
+        let trees = meta.spans[TREES_SPAN];
         let trees = (trees.element_count > 0 && trees.byte_count as u64 == trees.element_count as u64 * crate::tiles::trees::TREE_INSTANCE_STRIDE).then(|| TreeGeometry {
             byte_offset: trees.byte_offset as u64,
             count: trees.element_count as u32,
             quarter_starts: meta.tree_quarter_starts.clone(),
         });
         let labels = TileLabels::new(buffer.clone(), meta.labels, label_runs);
-        Ok(GpuTile { byte_length: buffer.size(), buffer, ground, roads, bridge_overlay, extruded, trees, labels })
+        Ok(GpuTile { byte_length: buffer.size(), buffer, ground, roads, bridge_overlay, trees, labels })
     }
 }

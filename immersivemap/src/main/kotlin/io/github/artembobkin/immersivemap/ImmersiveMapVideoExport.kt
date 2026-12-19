@@ -284,7 +284,7 @@ class ImmersiveMapTourVideoRecorder {
         val engine = try {
             ImmersiveMapEngine.offscreen(
                 context.cacheDir.absolutePath, configuration.width, configuration.height, density, bytes, Locale.getDefault().toLanguageTag(),
-                OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModel.read(context),
+                OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModels.read(context),
             )
         } catch (failure: MapEngineException.StyleFile) {
             throw ImmersiveMapVideoExportException.ResourcesUnavailable(failure.message ?: "the style file could not be read")

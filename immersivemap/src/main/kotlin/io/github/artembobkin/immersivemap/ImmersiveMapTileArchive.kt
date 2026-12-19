@@ -12,7 +12,8 @@ import java.io.FileNotFoundException
 import java.io.IOException
 
 /**
- * Where a PMTiles archive is, for [ImmersiveMapSettings.tileArchive] and
+ * Where a PMTiles archive is, for [ImmersiveMapSettings.tileArchive],
+ * [ImmersiveMapSettings.buildingTiles] and
  * [ImmersiveMapSettings.modelArchive]: on a host, read over HTTP range
  * requests, or on the device. An archive on the device is how an app
  * ships a map and renders it with no network at all:

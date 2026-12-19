@@ -1,28 +1,31 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-//! Where model tiles come from: the disk cache, and behind it the model
-//! archive (the Swift engine's `ModelTileSource`). The archive is a
-//! PMTiles file like the map's, read by the same client: the header and
-//! the directory once, then one range request a tile. A tile the
-//! directory does not list costs no request, which matters here because
-//! most of the map has no models.
+//! Where the tiles of a layer come from: the disk cache, and behind it
+//! tiles by address or one PMTiles archive (the Swift engine's
+//! `VersionedTileSource`).
 //!
-//! The hosted archive's tiles are at addresses of their own, which a CDN
-//! keeps close to whoever asks, and there the archive is not read at all: a
-//! tile of a zoom the models are baked at (`Detail`) is asked of its
-//! address, HTTP 204 is a tile with no models, and each tile is kept on disk
-//! with the ETag it came with. Asked again in a later session it is asked
-//! with that ETag (`If-None-Match`), and HTTP 304 serves the copy on disk. A
-//! tile asked once in a session is not asked again in it, and with no
-//! network the copy on disk serves.
+//! An archive is read by the same client the map's is: the header and the
+//! directory once, then one range request a tile. A tile the directory does
+//! not list costs no request, which matters for the models, which most of
+//! the map has none of.
 //!
-//! The disk keeps a tile as the GPU takes it, inflated. The tiles of an
-//! archive read for them are kept under the archive's URL and the ETag its
-//! host gives it. An archive overwritten
-//! under one name changes its ETag: the tiles kept under the old one are
-//! removed, and the map shows the new models with no cache to clear. With
-//! no network the last ETag seen stands, so the tiles on disk still serve.
+//! Tiles by address are ones a CDN keeps close to whoever asks: a tile of a
+//! zoom the layer has (`Kind::zooms`) is asked of its address, HTTP 204 is
+//! a tile with nothing in it, and each tile is kept on disk with the ETag
+//! it came with, under its own zoom, x and y: two tiles may share an ETag.
+//! Asked again in a later session it is asked with that ETag
+//! (`If-None-Match`), and HTTP 304 serves the copy on disk. A tile asked
+//! once in a session is not asked again in it, and with no network the copy
+//! on disk serves.
+//!
+//! The disk keeps a tile inflated, as its source sent it. Nothing of how it
+//! is drawn is in it, so another style reads the same copy. The tiles of an
+//! archive are kept under the archive's URL and the ETag its host gives it.
+//! An archive overwritten under one name changes its ETag: the tiles kept
+//! under the old one are removed, and the map shows the new tiles with no
+//! cache to clear. With no network the last ETag seen stands, so the tiles
+//! on disk still serve.
 
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
@@ -30,20 +33,9 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::planner::{Detail, Tile};
+use super::{Kind, Tile};
 use crate::tiles::archive::{Archive, ArchiveError, ArchiveFile, ByteRanges, FileRanges, Held, HttpRanges};
 use crate::tiles::source::{Conditional, TileAddresses};
-
-/// The archive of models the engine's style files name.
-pub const HOSTED_ARCHIVE_URL: &str = "https://tiles.immersivemap.dev/models.pmtiles";
-/// The hosted archive's tiles by address, at zooms 14, 15 and 16, each with an ETag of its own.
-pub const HOSTED_TILE_URL_TEMPLATE: &str = "https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile";
-
-/// The folder of the model tiles under the host's cache folder, and the version of its layout.
-const ROOT_FOLDER: &str = "immersivemap-model-tiles";
-/// Dedicated cache folder for the distant-horizon landmark archive.
-pub const LANDMARK_ROOT_FOLDER: &str = "immersivemap-landmark-tiles";
-const LAYOUT: &str = "v1";
 
 /// Returns `true` when `url` is a per-tile addressed template containing `{z}`, `{x}`, and `{y}`.
 pub fn is_addressed_template(url: &str) -> bool {
@@ -64,25 +56,36 @@ const ADDRESSED: &str = "addressed";
 /// The extension of the file that keeps a tile's ETag, beside the tile.
 const ETAG_EXTENSION: &str = "etag";
 
+/// Where a layer's tiles are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Location {
+    /// One PMTiles archive: an address, or a `file:` URL or an absolute
+    /// path that reads it from disk (`ArchiveFile::of_location`).
+    Archive(String),
+    /// A tile by its address, a URL with `{z}`, `{x}` and `{y}` in it.
+    Addresses(String),
+}
+
 /// What the source says of a tile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// The tile's bytes, inflated.
     Tile(Vec<u8>),
-    /// The archive has no models in this tile.
+    /// The source has nothing in this tile.
     Missing,
-    /// The archive holds no tiles of this zoom at all: its level of detail was not baked.
+    /// The source holds no tiles of this zoom at all.
     ZoomMissing,
 }
 
-/// What reads a model tile's bytes: the source, or what a test gives.
-pub trait ModelTileBytes: Send + Sync {
+/// What reads a tile's bytes: the source, or what a test gives.
+pub trait TileBytes: Send + Sync {
     fn tile(&self, tile: Tile) -> Result<Outcome, ArchiveError>;
     /// Drops a kept tile whose bytes turned out not to be a tile.
     fn discard(&self, _tile: Tile) {}
 }
 
-pub struct ModelTileSource {
+pub struct VersionedTileSource {
+    kind: Kind,
     /// Makes the archive's client: again when the archive turns out to have been replaced.
     opens: Box<dyn Fn() -> Archive + Send + Sync>,
     archive: Mutex<Arc<Archive>>,
@@ -109,16 +112,22 @@ fn version_name(etag: &str) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-impl ModelTileSource {
-    /// The source of the archive at `url`, an addressed `{z}/{x}/{y}` template, or a `file:` URL or
-    /// an absolute path that reads it from disk (`ArchiveFile::of_location`), keeping up to `quota` bytes of its tiles under `cache_dir`.
-    pub fn new(url: &str, headers: &[(String, String)], cache_dir: Option<&Path>, quota: u64, clears: bool) -> ModelTileSource {
-        ModelTileSource::new_with_root_folder(url, headers, cache_dir, ROOT_FOLDER, quota, clears)
+impl VersionedTileSource {
+    /// The source of the tiles at `location`, every request carrying
+    /// `headers`, keeping up to `quota` bytes of them under `cache_dir`.
+    pub fn new(kind: Kind, location: &Location, headers: &[(String, String)], cache_dir: Option<&Path>, quota: u64, clears: bool) -> VersionedTileSource {
+        match location {
+            Location::Archive(url) => VersionedTileSource::of_archive(kind, url, None, headers, cache_dir, quota, clears),
+            Location::Addresses(template) => VersionedTileSource::of_archive(kind, template, Some(template), headers, cache_dir, quota, clears),
+        }
     }
 
-    /// Same as [`ModelTileSource::new`], storing cached tiles under a custom root folder
-    /// (e.g. [`LANDMARK_ROOT_FOLDER`]) so primary and landmark caches never collide.
-    pub fn new_with_root_folder(url: &str, headers: &[(String, String)], cache_dir: Option<&Path>, root_folder: &str, quota: u64, clears: bool) -> ModelTileSource {
+    /// The source of the archive at `url`, its tiles read at their own
+    /// addresses where a `template` names them (or where `url` itself is a
+    /// `{z}/{x}/{y}` addressed template). The cache identity strips any
+    /// rotating signed query string so ETag revalidation survives signature
+    /// refreshes.
+    pub fn of_archive(kind: Kind, url: &str, template: Option<&str>, headers: &[(String, String)], cache_dir: Option<&Path>, quota: u64, clears: bool) -> VersionedTileSource {
         let (location, headers_of) = (url.to_owned(), headers.to_vec());
         let file = ArchiveFile::of_location(url);
         let opens = move || {
@@ -126,35 +135,28 @@ impl ModelTileSource {
                 Some(file) => Box::new(FileRanges::of(file.clone())),
                 None => Box::new(HttpRanges::new(location.clone(), headers_of.clone())),
             };
-            Archive::of_model_tiles(ranges)
+            (kind.archive)(ranges)
         };
-        let (addressed, cache_identity) = if url == HOSTED_ARCHIVE_URL {
-            (Some(TileAddresses::new(HOSTED_TILE_URL_TEMPLATE, u8::MAX, headers.to_vec())), url)
-        } else if is_addressed_template(url) {
-            (Some(TileAddresses::new(url, u8::MAX, headers.to_vec())), strip_query_for_cache_identity(url))
-        } else {
-            (None, strip_query_for_cache_identity(url))
-        };
-        ModelTileSource::with_root_folder(Box::new(opens), cache_identity, addressed, cache_dir, root_folder, quota, clears)
+        let effective_template = template.or_else(|| is_addressed_template(url).then_some(url));
+        let addressed = effective_template.map(|template| TileAddresses::new(template, u8::MAX, headers.to_vec()));
+        let cache_identity = strip_query_for_cache_identity(url);
+        VersionedTileSource::with(kind, Box::new(opens), cache_identity, addressed, cache_dir, quota, clears)
     }
 
     /// The same over whatever archive `opens` makes, which a test gives.
-    pub fn with(opens: Box<dyn Fn() -> Archive + Send + Sync>, identity: &str, addressed: Option<TileAddresses>, cache_dir: Option<&Path>, quota: u64, clears: bool) -> ModelTileSource {
-        ModelTileSource::with_root_folder(opens, identity, addressed, cache_dir, ROOT_FOLDER, quota, clears)
-    }
-
-    pub fn with_root_folder(opens: Box<dyn Fn() -> Archive + Send + Sync>, identity: &str, addressed: Option<TileAddresses>, cache_dir: Option<&Path>, root_folder: &str, quota: u64, clears: bool) -> ModelTileSource {
-        let root = cache_dir.map(|cache| cache.join(root_folder));
-        // The style file's clearing of the disk as the app starts: once in the life of the process.
-        static CLEARED: std::sync::Once = std::sync::Once::new();
-        if clears && let Some(root) = &root {
-            CLEARED.call_once(|| {
-                let _ = std::fs::remove_dir_all(root);
-            });
+    pub fn with(kind: Kind, opens: Box<dyn Fn() -> Archive + Send + Sync>, identity: &str, addressed: Option<TileAddresses>, cache_dir: Option<&Path>, quota: u64, clears: bool) -> VersionedTileSource {
+        let root = cache_dir.map(|cache| cache.join(kind.folder));
+        // The style file's clearing of the disk as the app starts: once for each folder in the life of the process.
+        static CLEARED: Mutex<std::collections::BTreeSet<PathBuf>> = Mutex::new(std::collections::BTreeSet::new());
+        if clears
+            && let Some(root) = &root
+            && CLEARED.lock().expect("the cleared folders").insert(root.clone())
+        {
+            let _ = std::fs::remove_dir_all(root);
         }
         let mut hasher = DefaultHasher::new();
         identity.hash(&mut hasher);
-        let folder = root.filter(|_| quota > 0).map(|root| root.join(LAYOUT).join(format!("{:016x}", hasher.finish())));
+        let folder = root.filter(|_| quota > 0).map(|root| root.join(kind.layout).join(format!("{:016x}", hasher.finish())));
         let version = if addressed.is_some() {
             // Each tile has its own ETag, so one folder: the uploads' folders of the archive read before are left behind.
             for entry in folder.iter().flat_map(std::fs::read_dir).flatten().flatten() {
@@ -168,7 +170,7 @@ impl ModelTileSource {
             remembered.unwrap_or_else(|| UNVERSIONED.to_owned())
         };
         let archive = Mutex::new(Arc::new(opens()));
-        ModelTileSource { opens, archive, addressed, confirmed: Mutex::new(HashSet::new()), folder, version: Mutex::new(version), quota, trims: std::sync::Once::new() }
+        VersionedTileSource { kind, opens, archive, addressed, confirmed: Mutex::new(HashSet::new()), folder, version: Mutex::new(version), quota, trims: std::sync::Once::new() }
     }
 
     fn archive(&self) -> Arc<Archive> {
@@ -182,7 +184,7 @@ impl ModelTileSource {
 
     fn file(&self, tile: Tile) -> Option<PathBuf> {
         let folder = self.folder.as_ref()?;
-        Some(folder.join(&*self.version.lock().expect("the version")).join(format!("{}-{}-{}.immt", tile.z, tile.x, tile.y)))
+        Some(folder.join(&*self.version.lock().expect("the version")).join(format!("{}-{}-{}.{}", tile.z, tile.x, tile.y, self.kind.extension)))
     }
 
     /// Moves to the tiles of the upload `etag` names. On a change the
@@ -292,7 +294,7 @@ impl ModelTileSource {
     /// The tile from its address, or from the disk when the host says the
     /// copy there is its own, or cannot be asked.
     fn read_addressed(&self, addresses: &TileAddresses, tile: Tile) -> Result<Outcome, ArchiveError> {
-        if !Detail::ALL.iter().any(|detail| detail.tile_zoom() == tile.z) {
+        if !self.kind.zooms.contains(&tile.z) {
             return Ok(Outcome::ZoomMissing);
         }
         self.trims.call_once(|| self.trim());
@@ -337,7 +339,7 @@ impl ModelTileSource {
     }
 }
 
-impl ModelTileBytes for ModelTileSource {
+impl TileBytes for VersionedTileSource {
     fn tile(&self, tile: Tile) -> Result<Outcome, ArchiveError> {
         if let Some(addresses) = &self.addressed {
             return self.read_addressed(addresses, tile);
@@ -365,15 +367,17 @@ pub mod tests {
     use super::*;
     use crate::tiles::archive::MemoryRanges;
 
+    const KIND: Kind = crate::model_tiles::KIND;
+
     /// A PMTiles archive of model tiles holding `tiles`.
     pub fn archive_of(tiles: &[(Tile, Vec<u8>)]) -> Vec<u8> {
         let tiles = tiles.iter().map(|(tile, bytes)| pmtiles::WriterTile { z: tile.z as u8, x: tile.x as u32, y: tile.y as u32, data: bytes.clone() }).collect();
         pmtiles::write_archive(tiles, pmtiles::Compression::None, pmtiles::TileType::Unknown).expect("an archive")
     }
 
-    fn source(archive: Vec<u8>, cache: Option<&Path>) -> ModelTileSource {
+    fn source(archive: Vec<u8>, cache: Option<&Path>) -> VersionedTileSource {
         let bytes: Arc<[u8]> = archive.into();
-        ModelTileSource::with(Box::new(move || Archive::of_model_tiles(Box::new(MemoryRanges::new("models", bytes.clone())))), "memory://models", None, cache, 1 << 20, false)
+        VersionedTileSource::with(KIND, Box::new(move || Archive::of_model_tiles(Box::new(MemoryRanges::new("models", bytes.clone())))), "memory://models", None, cache, 1 << 20, false)
     }
 
     const HELD: Tile = Tile { z: 14, x: 9904, y: 5120 };
@@ -402,7 +406,7 @@ pub mod tests {
         let kept = first.file(HELD).expect("a file");
         assert_eq!(std::fs::read(&kept).ok().as_deref(), Some(&b"models"[..]));
         // The disk answers for an archive that no longer does.
-        let offline = ModelTileSource::with(Box::new(|| Archive::of_model_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), "memory://models", None, Some(&cache), 1 << 20, false);
+        let offline = VersionedTileSource::with(KIND, Box::new(|| Archive::of_model_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), "memory://models", None, Some(&cache), 1 << 20, false);
         assert_eq!(offline.tile(HELD).ok(), Some(Outcome::Tile(b"models".to_vec())));
         assert!(offline.tile(Tile { z: 14, x: 1, y: 1 }).is_err(), "what the disk lacks waits for the archive");
         // A tile that turned out unreadable is dropped.
@@ -445,8 +449,8 @@ pub mod tests {
             })
         }
 
-        fn source(&self, cache: &Path) -> ModelTileSource {
-            ModelTileSource::with(Box::new(|| Archive::of_model_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), HOSTED_ARCHIVE_URL, Some(self.addresses()), Some(cache), 1 << 20, false)
+        fn source(&self, cache: &Path) -> VersionedTileSource {
+            VersionedTileSource::with(KIND, Box::new(|| Archive::of_model_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), "memory://models", Some(self.addresses()), Some(cache), 1 << 20, false)
         }
 
         fn set(&self, tile: Option<(&[u8], &str)>) {
@@ -473,7 +477,7 @@ pub mod tests {
         assert_eq!(source.tile(HELD).ok(), Some(Outcome::Tile(b"models".to_vec())));
         assert_eq!(source.tile(HELD).ok(), Some(Outcome::Tile(b"models".to_vec())));
         assert_eq!(*host.asked.lock().expect("the log"), [("https://tiles.example.com/models/14/9904/5120.tile".to_owned(), None)]);
-        // Only the zooms the models are baked at are asked.
+        // Only the zooms the layer has are asked.
         assert_eq!(source.tile(Tile { z: 13, x: 1, y: 1 }).ok(), Some(Outcome::ZoomMissing));
         assert_eq!(source.tile(Tile { z: 17, x: 1, y: 1 }).ok(), Some(Outcome::ZoomMissing));
         assert_eq!(host.asked.lock().expect("the log").len(), 1);
@@ -517,6 +521,31 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&cache);
     }
 
+    /// Two tiles of one ETag, as a host gives tiles of the same bytes: each is kept as its own.
+    #[test]
+    fn tiles_that_share_an_etag_are_not_taken_for_one_another() {
+        let cache = cache_folder("shared-etag");
+        let addresses = || {
+            TileAddresses::with_fetch("https://tiles.example.com/buildings/{z}/{x}/{y}.mvt", u8::MAX, |url, etag| {
+                let status = if etag == Some("\"one\"") { 304 } else { 200 };
+                let body = if status == 304 { Vec::new() } else { url.as_bytes().to_vec() };
+                Ok(crate::tiles::source::Answer { status, retry_after: None, etag: Some("\"one\"".to_owned()), body })
+            })
+        };
+        let source = || VersionedTileSource::with(crate::tiles::building_tiles::KIND, Box::new(|| Archive::new(Box::new(FileRanges::new("/nonexistent/buildings.pmtiles")))), "buildings", Some(addresses()), Some(&cache), 1 << 20, false);
+        let tiles = [Tile { z: 14, x: 10707, y: 7005 }, Tile { z: 15, x: 21415, y: 14010 }];
+        let read = |source: &VersionedTileSource| tiles.map(|tile| match source.tile(tile) {
+            Ok(Outcome::Tile(bytes)) => String::from_utf8(bytes).expect("the URL"),
+            other => panic!("{other:?}"),
+        });
+        let first = read(&source());
+        assert_eq!(first, ["https://tiles.example.com/buildings/14/10707/7005.mvt", "https://tiles.example.com/buildings/15/21415/14010.mvt"]);
+        // A later session: the host answers 304 to both, and each has its own copy.
+        assert_eq!(read(&source()), first);
+        assert_eq!(source().tile(Tile { z: 12, x: 0, y: 0 }).ok(), Some(Outcome::ZoomMissing));
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
     #[test]
     fn the_uploads_of_the_archive_read_before_are_removed() {
         let cache = cache_folder("uploads");
@@ -549,7 +578,8 @@ pub mod tests {
                     Some((bytes, tag)) => answer(200, Some(tag), bytes.clone()),
                 })
             });
-            ModelTileSource::with(
+            VersionedTileSource::with(
+                KIND,
                 Box::new(|| Archive::of_model_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))),
                 strip_query_for_cache_identity(template),
                 Some(addresses),

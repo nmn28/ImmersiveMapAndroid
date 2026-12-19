@@ -23,6 +23,7 @@ use crate::relief::settings::{GroundReliefRepr, GroundReliefSettings};
 use crate::scene::SceneSettings;
 use crate::tiles::archive::ArchiveFile;
 use crate::tiles::loader::{GroundFlatteningSettings, LabelSettings};
+use crate::versioned_tiles::source::Location;
 
 /// How a gesture of the host turns into a move of the camera, beyond what
 /// the camera state itself reads (`CameraSettings`): the style file's
@@ -229,7 +230,9 @@ pub struct ModelArchiveSettings {
     pub disk_cache_size_in_bytes: u64,
     /// How much nearer in depth than it stands a model is drawn, a share
     /// of its distance from the eye, by the camera's zoom (`depthBias`):
-    /// what puts a model over the map's own building where the two share a wall.
+    /// what settles a wall a model shares with a building beside it. The
+    /// buildings a model stands in for are not drawn with it, so the shipped
+    /// files keep it at zero.
     pub depth_bias: ZoomCurve,
     /// The zoom the models are drawn from (`minimumZoom`).
     pub minimum_zoom: f64,
@@ -285,6 +288,49 @@ impl From<ModelArchiveRepr> for ModelArchiveSettings {
             medium_detail_zoom: repr.medium_detail_zoom,
             high_detail_zoom: repr.high_detail_zoom,
             detail_switch_margin: repr.detail_switch_margin,
+        }
+    }
+}
+
+/// The map's buildings from zoom 13 on and how their tiles are kept: the
+/// settings file's `buildingTiles`. The buildings come in tiles of their
+/// own, at zooms 13, 14 and 15 (`tiles::building_tiles`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildingTilesSettings {
+    /// Where the tiles are: a PMTiles archive (`archiveURL`), or a tile by
+    /// its address (`tileURLTemplate`) where no archive is named. `None`
+    /// draws no buildings from zoom 13 on.
+    pub source: Option<Location>,
+    /// The headers sent with each request.
+    pub request_headers: Vec<(String, String)>,
+    /// The memory the tiles left behind may keep.
+    pub memory_budget_in_bytes: u64,
+    /// The disk the tiles read may take.
+    pub disk_cache_size_in_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct BuildingTilesRepr {
+    #[serde(rename = "tileURLTemplate")]
+    tile_url_template: Option<String>,
+    #[serde(rename = "archiveURL")]
+    archive_url: Option<String>,
+    #[serde(rename = "requestHeaders")]
+    request_headers: std::collections::BTreeMap<String, String>,
+    #[serde(rename = "memoryBudgetInBytes")]
+    memory_budget_in_bytes: f64,
+    #[serde(rename = "diskCacheSizeInBytes")]
+    disk_cache_size_in_bytes: f64,
+}
+
+impl From<BuildingTilesRepr> for BuildingTilesSettings {
+    fn from(repr: BuildingTilesRepr) -> BuildingTilesSettings {
+        let named = |url: Option<String>| url.filter(|url| !url.is_empty());
+        BuildingTilesSettings {
+            source: named(repr.archive_url).map(Location::Archive).or_else(|| named(repr.tile_url_template).map(Location::Addresses)),
+            request_headers: repr.request_headers.into_iter().collect(),
+            memory_budget_in_bytes: repr.memory_budget_in_bytes.max(0.0) as u64,
+            disk_cache_size_in_bytes: repr.disk_cache_size_in_bytes.max(0.0) as u64,
         }
     }
 }
@@ -355,6 +401,8 @@ pub struct MapSettings {
     pub tile_grid: TileGridSettings,
     /// The archive of 3D models and how they are drawn (`modelArchive`).
     pub model_archive: ModelArchiveSettings,
+    /// The map's buildings from zoom 13 on (`buildingTiles`).
+    pub building_tiles: BuildingTilesSettings,
 }
 
 /// How the far rings' ground, drawn from pictures of its tiles, reads them
@@ -608,6 +656,8 @@ struct SettingsRepr {
     pins: PinSettings,
     tile_grid: TileGridRepr,
     model_archive: ModelArchiveRepr,
+    #[serde(rename = "buildingTiles")]
+    building_tiles: BuildingTilesRepr,
     attribution: AttributionRepr,
     controls: ControlsRepr,
 }
@@ -1091,6 +1141,7 @@ impl MapSettings {
             pins: repr.pins,
             tile_grid: repr.tile_grid.into(),
             model_archive: repr.model_archive.into(),
+            building_tiles: repr.building_tiles.into(),
         })
     }
 
@@ -1368,6 +1419,13 @@ mod tests {
             ("modelArchive.mediumDetailZoom", "15.5"),
             ("modelArchive.highDetailZoom", "16.5"),
             ("modelArchive.detailSwitchMargin", "0.2"),
+            ("buildingTiles.tileURLTemplate", r#""https://example.org/buildings/{z}/{x}/{y}.mvt""#),
+            ("buildingTiles.tileURLTemplate", "null"),
+            ("buildingTiles.archiveURL", r#""https://example.org/buildings.pmtiles""#),
+            ("buildingTiles.archiveURL", "null"),
+            ("buildingTiles.requestHeaders", r#"{"Authorization":"Bearer of-a-test"}"#),
+            ("buildingTiles.memoryBudgetInBytes", "1048576"),
+            ("buildingTiles.diskCacheSizeInBytes", "0"),
             ("tiles.parsing.maximumConcurrentParses", "2"),
             ("tiles.cache.clearDiskCachesOnLaunch", "true"),
             ("tiles.cache.preparedTileCacheEnabled", "false"),
@@ -1485,6 +1543,9 @@ mod tests {
         assert_eq!((models.minimum_zoom, models.medium_detail_zoom, models.high_detail_zoom, models.detail_switch_margin), (13.0, 15.5, 16.5, 0.2));
         // The curve of the test runs to one, and a model is drawn nearer by a quarter of its distance at most.
         assert_eq!((models.depth_bias_at(3.0), models.depth_bias_at(9.0)), (0.25, 0.25));
+        let buildings = &settings.building_tiles;
+        assert_eq!((&buildings.source, buildings.memory_budget_in_bytes, buildings.disk_cache_size_in_bytes), (&None, 1_048_576, 0));
+        assert_eq!(buildings.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
         let relief = &settings.ground_relief;
         assert_eq!((relief.is_enabled, relief.exaggeration, relief.appear_zoom, relief.collapse_zoom, relief.collapses_where_terrain_is_missing, relief.transition_seconds), (true, 1.5, 11.0, 14.5, false, 0.5));
         assert_eq!((relief.camera_terrain_zoom, relief.displacement_maximum_zoom, relief.maximum_concurrent_loads, relief.released_cache_bytes, relief.camera_clearance_metres, relief.casts_shadows), (11, 12, 6, 1_048_576, 30.0, false));
@@ -1544,15 +1605,57 @@ mod tests {
         assert_eq!(example.tile_source, TileArchiveLocation::Url("https://example.com/planet.pmtiles".to_owned()));
     }
 
-    /// The shipped files name the hosted archive of models, drawn from zoom 14 in three levels.
+    /// The shipped files name the hosted archive of models, drawn from camera zoom 13 in three levels and no nearer than they stand.
     #[test]
     fn the_shipped_files_draw_the_hosted_models() {
         let models = MapSettings::day("en").model_archive;
-        assert_eq!(models.archive_url.as_deref(), Some(crate::model_tiles::source::HOSTED_ARCHIVE_URL));
+        assert_eq!(models.archive_url.as_deref(), Some(crate::model_tiles::HOSTED_ARCHIVE_URL));
         assert_eq!((models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (134_217_728, 536_870_912));
-        assert_eq!((models.minimum_zoom, models.medium_detail_zoom, models.high_detail_zoom, models.detail_switch_margin), (14.0, 15.0, 16.0, 0.15));
-        assert!((models.depth_bias_at(14.0) - 0.05).abs() < 1e-6 && (models.depth_bias_at(17.0) - 0.01).abs() < 1e-6);
+        assert_eq!((models.minimum_zoom, models.medium_detail_zoom, models.high_detail_zoom, models.detail_switch_margin), (13.0, 15.0, 16.0, 0.15));
+        assert_eq!([13.0, 14.0, 17.0].map(|zoom| models.depth_bias_at(zoom)), [0.0; 3]);
         assert_eq!(MapSettings::night("en").model_archive, models);
+    }
+
+    /// The shipped files stand the hosted buildings from zoom 13 on.
+    #[test]
+    fn the_shipped_files_draw_the_hosted_buildings() {
+        for settings in [MapSettings::day("en"), MapSettings::night("en")] {
+            let buildings = settings.building_tiles;
+            assert_eq!(buildings.source, Some(Location::Addresses("https://tiles.immersivemap.dev/buildings/1/{z}/{x}/{y}.mvt".to_owned())));
+            assert_eq!((buildings.memory_budget_in_bytes, buildings.disk_cache_size_in_bytes), (64 << 20, 128 << 20));
+            assert!(buildings.request_headers.is_empty());
+            assert_eq!(settings.scene.extrusion.buildings_minimum_zoom, 13.0);
+        }
+    }
+
+    /// An archive goes before an address, an address is read where no archive is named, and neither is no source.
+    #[test]
+    fn the_buildings_source_is_an_archive_or_addresses_or_none() {
+        let day = map_style_file::presets::DAY_FILE;
+        let source = |archive: &str, template: &str| {
+            let changes = [change("buildingTiles.archiveURL", archive), change("buildingTiles.tileURLTemplate", template)];
+            MapSettings::from_style_file(&style_file_with(day, &changes).unwrap(), "en").unwrap().building_tiles.source
+        };
+        let (archive, template) = (r#""/data/buildings.pmtiles""#, r#""https://example.org/{z}/{x}/{y}.mvt""#);
+        assert_eq!(source(archive, template), Some(Location::Archive("/data/buildings.pmtiles".to_owned())));
+        assert_eq!(source("null", template), Some(Location::Addresses("https://example.org/{z}/{x}/{y}.mvt".to_owned())));
+        assert_eq!(source("null", "null"), None);
+    }
+
+    /// No setting has a default here: a file that leaves the group or a value of it out is refused.
+    #[test]
+    fn a_file_without_the_building_tiles_is_refused() {
+        let file = map_style_file::read(map_style_file::presets::DAY_FILE).expect("the day's file");
+        let whole = map_style_file::to_engine_json(&file.settings);
+        assert!(serde_json::from_value::<SettingsRepr>(whole.clone()).is_ok());
+        let without = |group: &str, name: &str| {
+            let mut settings = whole.clone();
+            let held = if group.is_empty() { &mut settings } else { &mut settings[group] };
+            assert!(held.as_object_mut().expect("a group").remove(name).is_some(), "{group}.{name} is in the file");
+            serde_json::from_value::<SettingsRepr>(settings).is_err()
+        };
+        assert!(without("", "buildingTiles"));
+        assert!(["requestHeaders", "memoryBudgetInBytes", "diskCacheSizeInBytes"].iter().all(|name| without("buildingTiles", name)));
     }
 
     #[test]

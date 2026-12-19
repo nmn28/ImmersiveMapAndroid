@@ -586,8 +586,10 @@ mod tests {
         let eye = [0.2, -0.35, 0.7];
         assert!(resolve(&input(&shadows, light, eye, SurfaceMode::Flat, ZOOM)).is_some());
         assert!(resolve(&input(&shadows, light, eye, SurfaceMode::Spherical, ZOOM)).is_none());
-        // The day's shadows come in between zoom 14 and 15.
-        assert!(resolve(&input(&shadows, light, eye, SurfaceMode::Flat, 14.0)).is_none());
+        // The day's shadows come in between zoom 12.5 and 13, whole where the buildings begin to stand.
+        assert!(resolve(&input(&shadows, light, eye, SurfaceMode::Flat, 12.5)).is_none());
+        let at_thirteen = resolve(&input(&shadows, light, eye, SurfaceMode::Flat, 13.0)).expect("shadows where the buildings begin");
+        assert!((at_thirteen.strength - 0.22).abs() < 1e-6, "{}", at_thirteen.strength);
         assert!(resolve(&input(&ShadowSettings { is_enabled: false, ..shadows.clone() }, light, eye, SurfaceMode::Flat, ZOOM)).is_none());
         for low in [[1.0, 1.0, 0.01], [0.3, 0.3, -1.0], [0.0, 0.0, 0.0]] {
             assert!(resolve(&input(&shadows, low, eye, SurfaceMode::Flat, ZOOM)).is_none());

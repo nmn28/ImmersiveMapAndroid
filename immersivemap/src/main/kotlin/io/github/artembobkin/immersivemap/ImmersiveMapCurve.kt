@@ -28,7 +28,7 @@ enum class ImmersiveMapCurveInterpolation {
 /**
  * A number by the camera's zoom (the Swift `ImmersiveMapZoomCurve`): one
  * value at every zoom, or stops the value runs between,
- * `ImmersiveMapZoomCurve(14.0 to 0.0, 15.0 to 0.22)`. Below the first stop
+ * `ImmersiveMapZoomCurve(12.5 to 0.0, 13.0 to 0.22)`. Below the first stop
  * and above the last the value is theirs.
  */
 class ImmersiveMapZoomCurve private constructor(internal val json: String) {

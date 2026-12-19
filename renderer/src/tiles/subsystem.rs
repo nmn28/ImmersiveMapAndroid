@@ -52,6 +52,10 @@
 //! relief casts shadows the raised ground is drawn into the light's windows
 //! as the buildings are, every point of it once (`relief::ground_squares`).
 //! The trees stand from a zoom the relief has collapsed by.
+//!
+//! The buildings from zoom 13 on are in none of these tiles: they come in
+//! tiles of their own (`building_tiles`), placed over the same targets, and
+//! draw here before the ground. A map without a source of them draws none.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -59,6 +63,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ash::vk;
+use map_frame::buildings::coverage::coarsest_raised_zoom;
 use map_frame::planner::{self, NoRelief, Placement, PlannerInput, Rules, Slot, T};
 use map_frame::view::View;
 
@@ -69,10 +74,13 @@ use map_geo::matrix;
 use tile_loading::retry::TileRetryController;
 use tile_parse::unification::{GroundStyleRun, RUN_ALPHA_OPAQUE, RUN_FLATTENED, RUN_LINES_CLASS};
 
-use super::buildings::{self, BuildingLayouts, BuildingSource, ExtrusionRise};
+use super::building_tiles::{BuildingTile, BuildingTileMaker, BuildingTiles};
+use super::buildings::{self, BuildingLayouts, ExtrusionRise, FrameRoofs, SharedRoofs, SharedStanding, StandingBuildings};
 use super::hidden_buildings::{HiddenBuildingIndexBuffers, HiddenIndices, SharedReplacedBuildings};
-use super::trees::{self, TreeModelMesh};
+use super::tree_coverage::{self, TreeSource};
+use super::trees::{self, TreeClearance, TreeGround, TreeModels};
 use map_style::style::default::ProtomapsBasemapMapStyle;
+use map_style::style::{TreeKind, TreePalette};
 use super::pipelines::SphereTileClass;
 use crate::scene::{ExtrusionSettings, SceneLightSettings, TreeSettings};
 use crate::globe::{self, GlobeFrameConstants, GlobeLight, GlobeLightSettings};
@@ -84,10 +92,13 @@ use super::loader::{LabelSettings, Outcome, ParseSettings, TileKey, TileLoader, 
 use super::pipelines::{self, FlatTileClass, FlatTilePipelines, TileLayouts, stencil};
 use super::raster::{self, RasterPipelines, RasterTextures};
 use crate::frame::{FrameContext, RenderSubsystem};
+use crate::engine::TileSettings;
 use crate::labels::cache::label_sources;
 use crate::labels::screen::SharedLabelSources;
+use crate::model_tiles::SharedDrawnModels;
 use crate::render_layer::RenderLayer;
 use crate::shadow_pass::ShadowTargets;
+use crate::versioned_tiles::{share_ground, tile_over};
 use crate::vulkan::passes::FramePass;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, Resource, Sampler, VulkanError};
 
@@ -330,23 +341,64 @@ pub struct OtherCasters {
 
 pub type SharedCasters = Arc<Mutex<OtherCasters>>;
 
-/// A tile's buildings as they may cast: its place and height in the world, and the quarters it draws.
+/// A building tile as the frame draws it, in whatever world copies: the tile and the indices it draws from.
+struct DrawnBuildings {
+    tile: Arc<BuildingTile>,
+    indices: HiddenIndices,
+}
+
+/// A tile's standing buildings as they may cast: their place and height in the world, and the quarters they draw.
 #[derive(Debug, Clone, Copy)]
 struct CasterSource {
-    tile: TileKey,
+    /// The tile, by its place in `drawn_buildings`.
+    buildings: usize,
+    wrap: i32,
     /// The tile's origin and side, in render world units.
     square: [f64; 3],
     z_scale: f64,
     quarters: u8,
-    by_quarters: bool,
     /// Its buildings' lifts on the relief, `None` on the plane.
     lifts: Option<LiftKey>,
     /// The lowest and the highest its buildings stand to, in world units.
     heights: [f64; 2],
 }
 
-/// One tile's buildings into a window of the light: the tile, its quarters, its record and its lifts.
-type CasterDraw = (TileKey, u8, u32, Option<LiftKey>);
+/// One tile's buildings into a window of the light: the tile's place in `drawn_buildings`, its quarters, its record and its lifts.
+type CasterDraw = (usize, u8, u32, Option<LiftKey>);
+
+impl DrawnBuildings {
+    /// The buildings in the quarters of `quarters`, one draw a run of them:
+    /// from the tile's own indices, or from its working buffer without the
+    /// buildings a model stands in for (`hidden_buildings`).
+    fn draw(&self, pass: &mut Pass<'_>, quarters: u8, instance: u32) {
+        let tile = &self.tile;
+        let (buffer, first_index, index_count, starts) = match &self.indices {
+            HiddenIndices::Whole => (&tile.buffer, tile.first_index, tile.index_count, &tile.quarter_index_starts),
+            HiddenIndices::Working { buffer, index_count, quarter_starts, .. } => (buffer, 0, *index_count, quarter_starts),
+            HiddenIndices::Nothing => return,
+        };
+        pass.set_vertex_buffer(0, &tile.buffer, tile.vertex_offset);
+        pass.set_index_buffer(buffer, 0, tile.index_type);
+        for (start, end) in buildings::quarter_runs(starts, (0, index_count), quarters) {
+            let end = end.min(index_count);
+            if end > start {
+                pass.draw_indexed(first_index + start..first_index + end, 0, instance..instance + 1);
+            }
+        }
+    }
+}
+
+/// The terrain a building tile stands on (the Swift `BuildingReliefLifts`):
+/// the ground under it is drawn in the map's own tiles, each raised by its
+/// terrain, and the buildings take the finest of those that holds their tile.
+fn building_displacement(ground: &[Placement], square: Slot) -> Option<T> {
+    ground
+        .iter()
+        .filter(|placement| placement.place_in.wrap == square.wrap && share_ground(placement.source, square.tile))
+        .filter_map(|placement| placement.displacement)
+        .filter(|terrain| tile_over(square.tile, terrain.z) == Some(*terrain))
+        .max_by_key(|terrain| terrain.z)
+}
 
 /// One square of the terrain casting into the light's windows: its square
 /// and world copy, its grid's cells a side and its relief.
@@ -358,10 +410,10 @@ struct ReliefCaster {
     relief: ReliefBinding,
 }
 
-/// One tile's buildings this frame: the quarters in view, its draw record, its stencil reference.
+/// One tile's buildings this frame: the tile's place in `drawn_buildings`, the quarters in view, its draw record, its stencil reference.
 #[derive(Debug, Clone, Copy)]
 struct BuildingDraw {
-    tile: TileKey,
+    buildings: usize,
     quarters: u8,
     instance: u32,
     stencil: u32,
@@ -369,24 +421,27 @@ struct BuildingDraw {
     lifts: Option<LiftKey>,
 }
 
-/// A tile's trees in the frame: its uniform slot, runs of its instances drawn, and optional filtered buffer.
+/// One kind of a tile's trees in the frame: its uniform slot, where the
+/// tile's instances lie and the runs of them drawn.
 struct TreeDraw {
-    tile: TileKey,
+    kind: TreeKind,
     slot: u32,
+    buffer: Buffer,
+    byte_offset: u64,
     ranges: Vec<(u32, u32)>,
     stencil: u32,
-    /// When archive model footprints suppress at least one tree in this tile, holds the
-    /// compacted 16-byte `TreeInstance` records (bound at offset 0). `None` = fast path
-    /// drawing directly from the tile arena.
-    filtered: Option<Buffer>,
 }
 
-/// Cached per-tile tree filtering outcome for a specific `footprints_version`.
+/// Cached per-tile archive-footprint tree filtering outcome for a specific
+/// `(footprints_version, standing_buffer_raw, standing_byte_offset)`.
 struct FilteredTreesEntry {
     version: u64,
-    /// `None` means zero trees in this tile were suppressed (draw directly from the tile arena).
-    /// `Some((buffer, count, quarter_starts))` holds compacted instances (`buffer` is `None` when all trees are suppressed).
-    filtered: Option<(Option<Buffer>, u32, Vec<u32>)>,
+    source_raw: u64,
+    source_offset: u64,
+    /// `None` means zero trees in this tile were suppressed (use `standing` as-is).
+    /// `Some(None)` means every tree in this tile was suppressed.
+    /// `Some(Some(filtered))` holds the compacted `StandingTrees`.
+    filtered: Option<Option<trees::StandingTrees>>,
 }
 
 /// What the tiles did in the last frame.
@@ -402,6 +457,11 @@ pub struct TileStats {
     pub draws: usize,
     /// The tiles whose buildings stand in the frame, in view or not.
     pub buildings: usize,
+    /// The building tiles drawn in the frame, flat ones among them, and the wanted ones on their way.
+    pub building_tiles: usize,
+    pub pending_building_tiles: usize,
+    /// The building tiles that leave out buildings a drawn model stands in for.
+    pub hidden_building_tiles: usize,
     /// The trees drawn in the frame: instances, after the thinning and the quarters out of view.
     pub trees: usize,
     /// The labels of the resident tiles: the screen labels' placement records, the road names and the names painted on the map.
@@ -425,8 +485,8 @@ pub struct FlatTilesSubsystem {
     device: Arc<Device>,
     /// Where the frame's label sources go for the labels, when the map draws them.
     label_sources: Option<SharedLabelSources>,
-    /// Where the frame's building rise goes for the labels on the roofs.
-    building_rise: Option<buildings::SharedBuildingRise>,
+    /// Where the frame's roofs go for the labels on them.
+    roofs: SharedRoofs,
     /// The frame's relief as what is placed on the ground reads it, filled while the relief is on.
     ground: crate::relief::lifts::SharedGroundHeights,
     /// The atlas of the system's glyphs, when the text is set with the host's fonts.
@@ -454,8 +514,8 @@ pub struct FlatTilesSubsystem {
     morph: bool,
     /// The polar caps, north and south, and their colours.
     caps: [GridMesh; 2],
-    /// The style's tree colours, which the trees' frame reads.
-    tree_palette: map_style::style::TreePalette,
+    /// The style's colours of each kind of tree.
+    tree_palettes: [TreePalette; TreeKind::ALL.len()],
     /// The buffer the frame's palette is written to.
     palette_buffer: Buffer,
     /// Whether the plane's horizon backdrop is laid (off for the debug view of uncovered ground).
@@ -515,24 +575,29 @@ pub struct FlatTilesSubsystem {
     shared_standing_group: SharedGroup,
     /// What casts beside the buildings (`OtherCasters`).
     other_casters: Vec<SharedCasters>,
-    /// The buildings the models drawn this frame stand in for, written by the model tiles.
+    /// The models drawn this frame, written by the model tiles.
+    drawn_models: SharedDrawnModels,
+    /// Shared Endure suppression state (archive model footprints, procedural tile coverage, app-hidden IDs).
     replaced_buildings: SharedReplacedBuildings,
-    /// The tiles' indices without them, kept while their tiles live.
+    /// The tiles' indices without the buildings those stand in for, kept while their tiles live.
     hidden_buildings: HiddenBuildingIndexBuffers,
-    /// What each tile whose buildings stand this frame draws them from.
-    building_indices: HashMap<TileKey, HiddenIndices>,
+    /// The building tiles, and the ones this frame draws.
+    building_tiles: BuildingTiles,
+    drawn_buildings: Vec<DrawnBuildings>,
+    /// Where the frame says which buildings stand, for the model tiles.
+    standing_buildings: SharedStanding,
     building_fog_buffer: Buffer,
     empty_lifts: Group,
     extrusion: ExtrusionSettings,
-    rise: ExtrusionRise<buildings::Square>,
+    rise: ExtrusionRise<Slot>,
     building_draws: Vec<BuildingDraw>,
-    /// The trees: their pipeline, the model (none when the host ships none,
-    /// or it does not read), their frame, the tiles' uniform slots, their
-    /// settings, the sun they are lit by and their own rise.
+    /// The trees: their pipelines, the kinds' models, their frame, the
+    /// draws' uniform slots, their settings, the sun they are lit by and
+    /// their own rise.
     tree_pipeline: Pipeline,
     tree_shadow_pipeline: Pipeline,
     tree_tile_layout: GroupLayout,
-    tree_model: Option<TreeModelMesh>,
+    tree_models: TreeModels,
     tree_frame_buffer: Buffer,
     tree_tiles: Buffer,
     tree_tiles_group: Group,
@@ -541,7 +606,9 @@ pub struct FlatTilesSubsystem {
     light: SceneLightSettings,
     /// The sun on the globe.
     globe_light: GlobeLightSettings,
-    tree_rise: ExtrusionRise<buildings::Square>,
+    tree_rise: ExtrusionRise<Slot>,
+    /// The trees of the drawn tiles off the buildings over them.
+    tree_clearance: TreeClearance,
     tree_draws: Vec<TreeDraw>,
     filtered_trees: HashMap<(TileKey, u64), FilteredTreesEntry>,
     /// The far rings' pictures: their pipelines, the pictures kept, and the frame's draws and bakes.
@@ -552,7 +619,7 @@ pub struct FlatTilesSubsystem {
     /// The map's own colour under a picture's fills, and the frame's colours in a number (`raster::colors_signature`).
     raster_clear: [f32; 4],
     raster_colors: u64,
-    /// The model's level of detail this frame, 0 the near one.
+    /// The models' level of detail this frame, 0 the near one.
     tree_level: usize,
     /// Where the roads' draws start in `draws`.
     roads_start: usize,
@@ -572,7 +639,7 @@ impl FlatTilesLayouts {
 
     /// What makes the loader's tiles.
     pub fn maker(&self, device: &Arc<Device>) -> TileMaker {
-        TileMaker { device: device.clone(), styles: self.tiles.styles.clone(), extruded_styles: self.buildings.styles.clone() }
+        TileMaker { device: device.clone(), styles: self.tiles.styles.clone() }
     }
 }
 
@@ -598,7 +665,7 @@ fn draws_of(device: &Arc<Device>, layout: &GroupLayout, records: u64) -> Result<
     Ok((buffer, group))
 }
 
-/// The trees' tile uniforms, `slots` of them, and their group, bound at a slot's offset per draw.
+/// The trees' draws' uniforms, `slots` of them, and their group, bound at a slot's offset per draw.
 fn tree_tiles(device: &Arc<Device>, layout: &GroupLayout, slots: u64) -> Result<(Buffer, Group), VulkanError> {
     let buffer = frame_uniform(device, "tree tiles", slots.max(1) * trees::TREE_TILE_SLOT_BYTES)?;
     let group = Group::new(layout, "tree tiles", &[Resource::Span { buffer: &buffer, offset: 0, size: trees::TREE_TILE_BYTES }])?;
@@ -685,10 +752,9 @@ impl FlatTilesSubsystem {
         self.label_sources = Some(sources);
     }
 
-    /// Has the frame's building rise written to `rise` as the buildings are
-    /// planned, for the labels standing on their roofs.
-    pub fn share_building_rise(&mut self, rise: buildings::SharedBuildingRise) {
-        self.building_rise = Some(rise);
+    /// Has the frame's roofs written to `roofs` as the buildings are placed, for the labels standing on them.
+    pub fn share_roofs(&mut self, roofs: SharedRoofs) {
+        self.roofs = roofs;
     }
 
     /// Has the glyphs of the tiles' names drawn into the system's atlas
@@ -712,10 +778,20 @@ impl FlatTilesSubsystem {
         (self.standing_layout.clone(), self.shared_standing_group.clone())
     }
 
-    /// Where the model tiles name the buildings their drawn models stand
-    /// in for: the frame's buildings leave those out (`hidden_buildings`).
+    /// Where the model tiles name their drawn models: the frame's buildings
+    /// leave out the ones those stand in for (`hidden_buildings`).
+    pub fn drawn_models(&self) -> SharedDrawnModels {
+        self.drawn_models.clone()
+    }
+
+    /// Shared Endure suppression state (archive model footprints for trees/props, procedural coverage, app-hidden IDs).
     pub fn replaced_buildings(&self) -> SharedReplacedBuildings {
         self.replaced_buildings.clone()
+    }
+
+    /// Where the last frame's buildings stand: a model coming up over them takes their height.
+    pub fn standing_buildings(&self) -> SharedStanding {
+        self.standing_buildings.clone()
     }
 
     /// Takes what casts beside the buildings into account: a frame has
@@ -754,8 +830,8 @@ impl FlatTilesSubsystem {
                 Resource::Buffer(&self.palette_buffer),
             ],
         )?;
-        // The buildings' frame: the tiles' camera and ground fog, a fog of
-        // their own, the shadows as the ground has them, the trees' frame.
+        // The buildings' frame: the tiles' camera, a fog of their own, the
+        // shadows as the ground has them, the trees' frame.
         let standing = Group::new(
             &self.standing_layout,
             "standing frame",
@@ -765,8 +841,8 @@ impl FlatTilesSubsystem {
                 Resource::Buffer(&self.shadow_buffer),
                 Resource::Image(map),
                 Resource::Sampler(&self.samplers.1),
-                Resource::Buffer(&self.fog_buffer),
                 Resource::Buffer(&self.tree_frame_buffer),
+                Resource::Nothing,
                 Resource::Buffer(&self.palette_buffer),
             ],
         )?;
@@ -791,14 +867,13 @@ impl FlatTilesSubsystem {
     }
 
     /// The tiles of `loader`, which makes them by `layouts`, drawn in
-    /// `pass`, the trees standing in them with `tree_model`
-    /// (`map_assets::TREE_MODEL` as the host ships it; none without, or with
-    /// a model that does not read).
-    pub fn new(device: &Arc<Device>, pass: &FramePass, shadows: &ShadowTargets, layouts: FlatTilesLayouts, loader: TileLoader, tree_model: Option<&[u8]>, settings: &crate::settings::MapSettings) -> Result<FlatTilesSubsystem, VulkanError> {
+    /// `pass`, the trees standing in them with the models `host` ships, and
+    /// the buildings of the tiles the settings name over them.
+    pub fn new(device: &Arc<Device>, pass: &FramePass, shadows: &ShadowTargets, layouts: FlatTilesLayouts, loader: TileLoader, host: &TileSettings, settings: &crate::settings::MapSettings) -> Result<FlatTilesSubsystem, VulkanError> {
         let tree_tile_layout = GroupLayout::new(device, "tree tile", &[Binding::MovingUniform])?;
         // Beside the tiles' own, as the engine makes its parts.
         let (pipelines, building_pipeline, tree_pipeline, caster_pipeline, tree_shadow_pipeline) = std::thread::scope(|scope| {
-            let tree_shadow = scope.spawn(|| trees::tree_shadow_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout));
+            let tree_shadow = scope.spawn(|| trees::tree_shadow_pipeline(device, shadows.mask_pass(), &layouts.buildings.standing_frame, &tree_tile_layout));
             let building = scope.spawn(|| buildings::building_pipeline(device, pass, &layouts.buildings, &layouts.tiles.draws, false));
             let caster = scope.spawn(|| buildings::caster_pipeline(device, shadows.caster_pass(), &layouts.buildings, &layouts.tiles.draws, false));
             let tree = scope.spawn(|| trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout));
@@ -833,7 +908,9 @@ impl FlatTilesSubsystem {
         let no_lifts = Buffer::with_contents(device, "no building lifts", vk::BufferUsageFlags::STORAGE_BUFFER, &[0; 4])?;
         let no_lift = zero_uniform(device, "no building lift", buildings::BUILDING_LIFT_UNIFORM_BYTES)?;
         let empty_lifts = Group::new(&layouts.buildings.lifts, "no building lifts", &[Resource::Buffer(&no_lifts), Resource::Buffer(&no_lift)])?;
-        let tree_model = tree_model.and_then(|bytes| TreeModelMesh::new(device, bytes).map_err(|why| log::warn!("no trees: the tree model is malformed: {why}")).ok());
+        let tree_models = TreeModels::new(device, &host.trees);
+        let maker = BuildingTileMaker { device: device.clone(), styles: layouts.buildings.styles.clone() };
+        let building_tiles = BuildingTiles::new(maker, &settings.style, &settings.building_tiles, host.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch);
         let (tree_tiles, tree_tiles_group) = tree_tiles(device, &tree_tile_layout, 16)?;
         // The frame's groups come with the shadows' images, below.
         let nothing = Group::new(&GroupLayout::new(device, "nothing", &[])?, "nothing", &[])?;
@@ -846,7 +923,7 @@ impl FlatTilesSubsystem {
         let mut subsystem = FlatTilesSubsystem {
             device: device.clone(),
             label_sources: None,
-            building_rise: None,
+            roofs: SharedRoofs::default(),
             ground: Default::default(),
             pipelines,
             loader,
@@ -862,7 +939,7 @@ impl FlatTilesSubsystem {
             globe_buffer,
             grids: HashMap::new(),
             caps,
-            tree_palette: super::loader::tree_palette(&settings.style),
+            tree_palettes: super::loader::tree_palettes(&settings.style),
             palette_buffer,
             lays_backdrop: true,
             draws_far_rings: true,
@@ -900,9 +977,12 @@ impl FlatTilesSubsystem {
             shared_frame_group: Arc::new(Mutex::new(nothing.clone())),
             shared_standing_group: Arc::new(Mutex::new(nothing)),
             other_casters: Vec::new(),
+            drawn_models: SharedDrawnModels::default(),
             replaced_buildings: SharedReplacedBuildings::default(),
-            hidden_buildings: HiddenBuildingIndexBuffers::new(),
-            building_indices: HashMap::new(),
+            hidden_buildings: HiddenBuildingIndexBuffers::default(),
+            building_tiles,
+            drawn_buildings: Vec::new(),
+            standing_buildings: SharedStanding::default(),
             building_fog_buffer,
             empty_lifts,
             extrusion: settings.scene.extrusion,
@@ -911,7 +991,7 @@ impl FlatTilesSubsystem {
             tree_pipeline,
             tree_shadow_pipeline,
             tree_tile_layout,
-            tree_model,
+            tree_models,
             tree_frame_buffer,
             tree_tiles,
             tree_tiles_group,
@@ -920,6 +1000,7 @@ impl FlatTilesSubsystem {
             light: settings.scene.light,
             globe_light: settings.scene.globe_light.clone(),
             tree_rise: ExtrusionRise::new(),
+            tree_clearance: TreeClearance::default(),
             tree_draws: Vec::new(),
             filtered_trees: HashMap::new(),
             raster,
@@ -971,11 +1052,21 @@ impl FlatTilesSubsystem {
         self.extrusion = extrusion;
     }
 
+    /// Where the building tiles come from and how they are kept.
+    pub fn set_building_tiles(&mut self, settings: &crate::settings::BuildingTilesSettings) {
+        self.building_tiles.set_settings(settings);
+    }
+
+    /// Lets go of the building tiles the last frame did not want: the system is short of memory.
+    pub fn trim_buildings(&mut self) {
+        self.building_tiles.trim();
+    }
+
     /// The trees' zooms, density and count a tile. A change of the count, or
     /// turning them on or off, parses the tiles again, as `set_style` does.
     pub fn set_trees(&mut self, trees: TreeSettings) {
         self.tree_settings = trees;
-        let trees_maximum_per_tile = if trees.is_enabled && self.tree_model.is_some() { trees.maximum_per_tile.max(0) } else { 0 };
+        let trees_maximum_per_tile = if trees.is_enabled && !self.tree_models.is_empty() { trees.maximum_per_tile.max(0) } else { 0 };
         let settings = ParseSettings { trees_maximum_per_tile, ..self.loader.parse_settings() };
         self.set_parse_settings(settings);
     }
@@ -1086,8 +1177,11 @@ impl FlatTilesSubsystem {
         if let Some(relief) = &mut self.relief {
             relief.set_style(&style.theme);
         }
-        let settings = ParseSettings { style, ..self.loader.parse_settings() };
-        self.set_parse_settings(settings);
+        let held = self.loader.parse_settings();
+        if held.style != style {
+            self.building_tiles.set_style(&style);
+        }
+        self.set_parse_settings(ParseSettings { style, ..held });
     }
 
     /// Parses the tiles with the label settings `labels` from now on, as `set_style` does.
@@ -1107,7 +1201,7 @@ impl FlatTilesSubsystem {
         if self.loader.set_parse_settings(settings) == revision {
             return;
         }
-        self.tree_palette = super::loader::tree_palette(&style);
+        self.tree_palettes = super::loader::tree_palettes(&style);
         for resident in self.resident.values_mut() {
             // A tile the archive does not have is missing in every style.
             if resident.gpu.is_some() {
@@ -1130,7 +1224,8 @@ impl FlatTilesSubsystem {
     /// keeps the windows of the tiles it wanted and no others.
     pub fn retry_after(&mut self) -> Option<Duration> {
         let now = self.now();
-        self.retry.earliest_next_retry(now).map(|at| Duration::from_secs_f64((at - now).max(0.0)))
+        let tiles = self.retry.earliest_next_retry(now).map(|at| Duration::from_secs_f64((at - now).max(0.0)));
+        [tiles, self.building_tiles.retry_after()].into_iter().flatten().min()
     }
 
     /// The network is back after being away: the tiles whose request never
@@ -1138,17 +1233,18 @@ impl FlatTilesSubsystem {
     /// out a pause that has grown while the device was offline. Returns
     /// whether there were any: the host draws a frame then.
     pub fn network_returned(&mut self) -> bool {
-        self.retry.retry_network_failures_now()
+        let buildings = self.building_tiles.network_returned();
+        self.retry.retry_network_failures_now() || buildings
     }
 
-    /// How many tiles the loader has yet to bring in.
+    /// How many tiles are yet to come in, the map's and the buildings'.
     pub fn pending(&self) -> usize {
-        self.loader.pending()
+        self.loader.pending() + self.building_tiles.stats().pending
     }
 
-    /// Whether the loader has tiles to bring in: the host draws again when they land.
+    /// Whether there are tiles to bring in: the host draws again when they land.
     pub fn is_loading(&self) -> bool {
-        self.loader.is_busy() || self.relief.as_ref().is_some_and(TileRelief::is_loading)
+        self.loader.is_busy() || self.building_tiles.is_loading() || self.relief.as_ref().is_some_and(TileRelief::is_loading)
     }
 
     /// Takes in the tiles that landed since the last frame.
@@ -1597,123 +1693,128 @@ impl FlatTilesSubsystem {
         }
     }
 
-    /// The buildings of the frame's placements on the plane (`BuildingExtrusionSubsystem.update`):
-    /// the building coverage from the draw zoom on, each tile's rise in its
-    /// record's z scale, the quarters in the camera's view. None off the
-    /// buildings' zoom, and the rise forgets them.
-    fn record_buildings(&mut self, context: &FrameContext, placements: &[Placement]) {
+    /// The buildings of the frame on the plane (the Swift
+    /// `BuildingExtrusionRenderSubsystem.update`): the building tiles over
+    /// `targets` and what stands in for the ones on their way, each tile's
+    /// rise in its record's z scale, the quarters in the camera's view. They
+    /// stand from the buildings' zoom on, in the tiles of that zoom and
+    /// finer. The others lie flat on the ground and cast nothing.
+    fn record_buildings(&mut self, context: &FrameContext, targets: &[Slot], placements: &[Placement]) {
         self.building_draws.clear();
         self.caster_sources.clear();
-        self.building_indices.clear();
-        // The models updated before the tiles: the buildings they stand in for go from the same frame.
-        let replaced = self.replaced_buildings.lock().expect("the replaced buildings").clone();
-        self.hidden_buildings.update(&replaced);
-        let resident = &self.resident;
-        self.hidden_buildings.retain(|tile, landed| resident.get(&tile).is_some_and(|held| held.landed == landed));
-        let is_raised = !self.sphere && context.planning_zoom >= self.extrusion.buildings_minimum_zoom;
-        let deepest = self.loader.max_zoom().map_or(buildings::PROVISIONAL_DEEPEST_ZOOM, i32::from);
-        let floor = buildings::minimum_draw_zoom(self.extrusion.buildings_minimum_zoom, deepest);
-        let sources: Vec<BuildingSource> = if is_raised {
-            placements
-                .iter()
-                .filter_map(|placement| {
-                    let gpu = self.resident.get(&key(placement.source))?.gpu.as_ref()?;
-                    Some(BuildingSource { tile: placement.source, wrap: placement.place_in.wrap, by_quarters: gpu.extruded.as_ref().is_some_and(|extruded| extruded.by_quarters()) })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let planned = buildings::plan(&sources, floor);
-        let keys: Vec<buildings::Square> = planned.iter().map(|placement| buildings::square(placement.tile, placement.wrap)).collect();
+        self.drawn_buildings.clear();
+        self.stats.hidden_building_tiles = 0;
+        let placed = self.building_tiles.place(targets, !self.sphere);
+        // The models and Endure procedural tiles updated before the tiles: the buildings they stand in for go from the same frame.
+        {
+            let drawn_models = self.drawn_models.lock().expect("the drawn models");
+            let procedural_covered = &self.replaced_buildings.lock().expect("the replaced buildings").procedural_covered_tiles;
+            self.hidden_buildings.update(&drawn_models, procedural_covered);
+        }
+        let camera_raises = context.planning_zoom >= self.extrusion.buildings_minimum_zoom;
+        let coarsest = coarsest_raised_zoom(self.extrusion.buildings_minimum_zoom);
+        let stands = |slot: &Slot, tile: &BuildingTile| camera_raises && slot.tile.z >= coarsest && !tile.is_flat;
+        let standing: Vec<Slot> = placed.iter().filter(|(placement, tile)| stands(&placement.place_in, tile)).map(|(placement, _)| placement.place_in).collect();
         // A tile taking over the ground of standing buildings keeps their height.
-        self.rise.advance(&keys, context.time_seconds, self.extrusion.rise_seconds, buildings::squares_overlap);
+        self.rise.advance(&standing, context.time_seconds, self.extrusion.rise_seconds, buildings::squares_overlap);
         let flat = &context.view.presentation.flat;
         // World units per metre along z for the depth cue: the tile zoom
         // cancels between the vertices' metres and the tile's matrix (the
         // style's anchor zoom of 16), so one constant serves every tile.
         let meters_to_world_z = (flat.render_map_size / (4096.0 * 65536.0)) as f32;
         let ceiling = buildings::standing_ceiling(flat.render_map_size);
-        let mut coverage = self.building_rise.as_ref().map(|_| buildings::BuildingRiseCoverage::default());
+        let mut roofs = FrameRoofs::default();
+        let mut signature = std::collections::hash_map::DefaultHasher::new();
         // On the relief each tile's buildings stand on the terrain its ground rises by.
         let on_terrain = !self.sphere && self.relief.as_ref().is_some_and(TileRelief::is_active);
-        for placement in planned {
-            let Some((gpu, extruded, landed)) = self.resident.get(&key(placement.tile)).and_then(|resident| { let gpu = resident.gpu.as_ref()?; Some((gpu, gpu.extruded.as_ref()?, resident.landed)) }) else {
-                continue;
-            };
+        for (placement, tile) in &placed {
+            let slot = placement.place_in;
+            let rise = stands(&slot, tile).then(|| self.rise.height_scale(&slot, context.time_seconds));
+            // The roofs' labels stand on every quarter the tile draws, in view or not.
+            roofs.coverage.add(placement, tile.id, &tile.roofs, rise.unwrap_or(0.0) as f32);
+            (tile.id, placement.quarters, rise.unwrap_or(0.0).to_bits()).hash(&mut signature);
             // Without the buildings a drawn model stands in for (`hidden_buildings`).
-            let indices = self.hidden_buildings.indices(&self.device, key(placement.tile), landed, &gpu.buffer, extruded);
-            self.building_indices.insert(key(placement.tile), indices);
-            // The finest terrain of the tile's placements, as its ground rises by (`relief::displacements`).
-            let displacement = placements.iter().filter(|other| on_terrain && other.source == placement.tile && other.place_in.wrap == placement.wrap).filter_map(|other| other.displacement).max_by_key(|terrain| terrain.z);
+            let indices = self.hidden_buildings.indices(&self.device, tile);
+            self.stats.hidden_building_tiles += usize::from(!matches!(indices, HiddenIndices::Whole));
+            if matches!(indices, HiddenIndices::Nothing) {
+                continue;
+            }
+            let displacement = if on_terrain { building_displacement(placements, slot) } else { None };
             let lifts = match (displacement, &mut self.relief) {
-                (Some(displacement), Some(tiles)) => tiles.building_lifts((key(placement.tile), landed), placement.tile, displacement, &extruded.anchors),
+                (Some(displacement), Some(tiles)) => tiles.building_lifts(tile.id, slot.tile, displacement, &tile.anchors),
                 _ => None,
             };
-            // The roofs' labels stand on every quarter the tile draws, in view or not.
-            if let Some(coverage) = &mut coverage {
-                coverage.add(placement.tile, placement.quarters, self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds));
-            }
-            let [ox, oy, size] = flat.tile_origin_and_size(placement.tile.x, placement.tile.y, placement.tile.z, placement.wrap);
+            let [ox, oy, size] = flat.tile_origin_and_size(slot.tile.x, slot.tile.y, slot.tile.z, slot.wrap);
             // On the relief the buildings stand between their lowest and their highest lift.
             let heights = lifts.and_then(|key| self.relief.as_ref()?.lift_span(&key)).map_or([0.0, ceiling], |[low, high]| [low.min(0.0), high.max(0.0) + ceiling]);
-            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, heights, placement.quarters, extruded.by_quarters());
-            // Kept off zero while the tile draws: the roofs' normals come out of the scaled matrix.
-            let height_scale = self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds).max(0.001);
+            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, heights, placement.quarters, tile.by_quarters());
+            let height_scale = rise.unwrap_or(0.0).max(buildings::FLAT_HEIGHT_SCALE);
+            let place = self.drawn_buildings.len();
+            self.drawn_buildings.push(DrawnBuildings { tile: tile.clone(), indices });
             // Out of view it may still cast into it.
-            self.caster_sources.push(CasterSource { tile: key(placement.tile), square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, quarters: placement.quarters, by_quarters: extruded.by_quarters(), lifts, heights });
+            if rise.is_some() {
+                self.caster_sources.push(CasterSource { buildings: place, wrap: slot.wrap, square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, quarters: placement.quarters, lifts, heights });
+            }
             if quarters == 0 {
                 continue;
             }
             let scale = (size / 4096.0) as f32;
             let z_scale = scale * height_scale as f32;
-            let values: [f32; 20] = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, z_scale, 0.0, ox as f32, oy as f32, 0.0, 1.0, meters_to_world_z, z_scale, 0.0, 0.0];
+            // A tile lying flat has no height to shade by.
+            let depth_cue = if rise.is_some() { meters_to_world_z } else { 0.0 };
+            let values: [f32; 20] = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, z_scale, 0.0, ox as f32, oy as f32, 0.0, 1.0, depth_cue, z_scale, 0.0, 0.0];
             let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
             for value in values {
                 self.records.extend_from_slice(&value.to_le_bytes());
             }
-            self.building_draws.push(BuildingDraw { tile: key(placement.tile), quarters, instance, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT, lifts });
+            self.building_draws.push(BuildingDraw { buildings: place, quarters, instance, stencil: stencil::reference(slot.tile.z) | stencil::SURFACE_MASK_BIT, lifts });
         }
-        self.stats.buildings = keys.len();
-        if let (Some(shared), Some(coverage)) = (&self.building_rise, coverage) {
-            *shared.lock().expect("the building rise") = coverage;
-        }
+        roofs.signature = signature.finish();
+        self.stats.buildings = standing.len();
+        let tiles = self.building_tiles.stats();
+        (self.stats.building_tiles, self.stats.pending_building_tiles) = (tiles.drawn, tiles.pending);
+        *self.standing_buildings.lock().expect("the standing buildings") = standing.into_iter().filter_map(|square| Some(StandingBuildings { square, since: self.rise.start_time(&square)? })).collect();
+        *self.roofs.lock().expect("the roofs") = Arc::new(roofs);
     }
 
-    /// The trees of the frame's placements on the plane (`TreeSubsystem.update`):
-    /// the building coverage of the tiles with trees from the trees' zoom,
-    /// each tile's rise, the quarters in the camera's view, thinned below
-    /// the full-density zoom. None without a model, off the trees' zoom and
-    /// on the globe, and the rise forgets them.
+    /// The trees of the frame's placements on the plane (the Swift
+    /// `TreeRenderSubsystem.update`): the tiles with trees from the trees'
+    /// zoom, each tile's rise, its trees off the buildings the frame draws,
+    /// the quarters in the camera's view, thinned below the full-density
+    /// zoom, a draw for each kind the tile stands. None without a model, off
+    /// the trees' zoom and on the globe, and the rise forgets them.
     fn record_trees(&mut self, context: &FrameContext, placements: &[Placement]) {
         self.tree_draws.clear();
         self.tree_slots.clear();
-        let Some(model) = &self.tree_model else {
-            self.stats.trees = 0;
+        self.stats.trees = 0;
+        if self.tree_models.is_empty() {
             return;
-        };
+        }
+        let resident = &self.resident;
+        self.tree_clearance.retain(|tile, landed| resident.get(&tile).is_some_and(|held| held.landed == landed));
         let settings = self.tree_settings;
         let zoom = context.planning_zoom;
         let is_raised = settings.is_enabled && !self.sphere && zoom >= settings.minimum_zoom;
         let deepest = self.loader.max_zoom().map_or(buildings::PROVISIONAL_DEEPEST_ZOOM, i32::from);
-        let floor = buildings::minimum_draw_zoom(settings.minimum_zoom, deepest);
-        let sources: Vec<BuildingSource> = if is_raised {
+        let floor = tree_coverage::minimum_draw_zoom(settings.minimum_zoom, deepest);
+        let sources: Vec<TreeSource> = if is_raised {
             placements
                 .iter()
                 .filter_map(|placement| {
                     let trees = self.resident.get(&key(placement.source))?.gpu.as_ref()?.trees.as_ref()?;
-                    Some(BuildingSource { tile: placement.source, wrap: placement.place_in.wrap, by_quarters: trees.quarter_starts.len() == buildings::QUARTER_COUNT + 1 })
+                    Some(TreeSource { square: Slot { tile: placement.source, wrap: placement.place_in.wrap }, by_quarters: trees.quarter_starts.len() == buildings::QUARTER_COUNT + 1 })
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let planned = buildings::plan(&sources, floor);
-        let keys: Vec<buildings::Square> = planned.iter().map(|placement| buildings::square(placement.tile, placement.wrap)).collect();
+        let planned = tree_coverage::plan(&sources, floor);
+        let keys: Vec<Slot> = planned.iter().map(|placement| placement.square).collect();
         self.tree_rise.advance(&keys, context.time_seconds, self.extrusion.rise_seconds, buildings::squares_overlap);
         // All of a tile's trees from the full-density zoom, halving with every zoom below it.
-        let share = 2f64.powf(zoom - settings.full_density_zoom).min(1.0) as f32;
+        let density = 2f64.powf(zoom - settings.full_density_zoom).min(1.0) as f32;
         self.tree_level = if zoom >= settings.near_detail_zoom { 0 } else { 1 };
+        let roofs = self.roofs.lock().expect("the roofs").clone();
         let flat = &context.view.presentation.flat;
         let ceiling = buildings::standing_ceiling(flat.render_map_size);
         let (footprints, footprints_version) = {
@@ -1726,67 +1827,79 @@ impl FlatTilesSubsystem {
             let resident = &self.resident;
             self.filtered_trees.retain(|&(tile, landed), _| resident.get(&tile).is_some_and(|held| held.landed == landed));
         }
-        let mut drawn = 0;
         for placement in planned {
-            let square = buildings::square(placement.tile, placement.wrap);
-            let rise = self.tree_rise.height_scale(&square, context.time_seconds);
+            let Slot { tile, wrap } = placement.square;
+            let rise = self.tree_rise.height_scale(&placement.square, context.time_seconds);
             if rise <= 0.0 {
                 continue;
             }
-            let tile_key = key(placement.tile);
-            let Some((gpu, trees, landed)) = self.resident.get(&tile_key).and_then(|resident| {
+            let tile_key = key(tile);
+            let Some((gpu, geometry, landed)) = self.resident.get(&tile_key).and_then(|resident| {
                 let gpu = resident.gpu.as_ref()?;
                 Some((gpu, gpu.trees.as_ref()?, resident.landed))
             }) else {
                 continue;
             };
-            let [ox, oy, size] = flat.tile_origin_and_size(placement.tile.x, placement.tile.y, placement.tile.z, placement.wrap);
-            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, [0.0, ceiling], placement.quarters, trees.quarter_starts.len() == buildings::QUARTER_COUNT + 1);
+            let [ox, oy, size] = flat.tile_origin_and_size(tile.x, tile.y, tile.z, wrap);
+            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, [0.0, ceiling], placement.quarters, geometry.quarter_starts.len() == buildings::QUARTER_COUNT + 1);
             if quarters == 0 {
                 continue;
             }
-            let (filtered_buf, effective_count, effective_quarters): (Option<Buffer>, u32, &[u32]) = if footprints.is_empty() {
-                (None, trees.count, &trees.quarter_starts)
+            let Some(cleared) = self.tree_clearance.trees(&self.device, tile, landed, &gpu.buffer, geometry, &roofs.coverage) else { continue };
+            let standing = if footprints.is_empty() {
+                cleared
             } else {
                 let cache_key = (tile_key, landed);
-                let needs_rebuild = self.filtered_trees.get(&cache_key).is_none_or(|entry| entry.version != footprints_version);
+                let source_raw = vk::Handle::as_raw(cleared.buffer.raw());
+                let source_offset = cleared.byte_offset;
+                let needs_rebuild = self
+                    .filtered_trees
+                    .get(&cache_key)
+                    .is_none_or(|entry| entry.version != footprints_version || entry.source_raw != source_raw || entry.source_offset != source_offset);
                 if needs_rebuild {
-                    let raw = gpu.buffer.bytes(trees.byte_offset, u64::from(trees.count) * trees::TREE_INSTANCE_STRIDE);
-                    let filtered = trees::filter_tree_instances_against_footprints(placement.tile.z, placement.tile.x, placement.tile.y, &raw, trees.count, &trees.quarter_starts, &footprints).map(|(bytes, kept_count, kept_quarters)| {
-                        let buf = if kept_count > 0 {
-                            let name = format!("filtered trees {}/{}/{}", tile_key.0, tile_key.1, tile_key.2);
+                    let raw = cleared.buffer.bytes(cleared.byte_offset, u64::from(cleared.count) * trees::TREE_INSTANCE_STRIDE);
+                    let filtered = trees::filter_tree_instances_against_footprints(tile.z, tile.x, tile.y, &raw, cleared.count, &cleared.quarter_starts, &footprints).map(|(bytes, kept_count, kept_quarters)| {
+                        if kept_count == 0 {
+                            None
+                        } else {
+                            let name = format!("filtered trees {}/{}/{}", tile.z, tile.x, tile.y);
                             Buffer::with_contents(&self.device, &name, vk::BufferUsageFlags::VERTEX_BUFFER, &bytes)
                                 .map_err(|error| log::error!("{name}: {error}"))
                                 .ok()
-                        } else {
-                            None
-                        };
-                        (buf, kept_count, kept_quarters)
+                                .map(|buffer| trees::StandingTrees { buffer, byte_offset: 0, count: kept_count, quarter_starts: kept_quarters })
+                        }
                     });
-                    self.filtered_trees.insert(cache_key, FilteredTreesEntry { version: footprints_version, filtered });
+                    self.filtered_trees.insert(cache_key, FilteredTreesEntry { version: footprints_version, source_raw, source_offset, filtered });
                 }
                 match self.filtered_trees.get(&cache_key).and_then(|entry| entry.filtered.as_ref()) {
-                    None => (None, trees.count, &trees.quarter_starts),
-                    Some((None, _, _)) => continue,
-                    Some((Some(buf), kept_count, kept_quarters)) => (Some(buf.clone()), *kept_count, kept_quarters.as_slice()),
+                    None => cleared,
+                    Some(None) => continue,
+                    Some(Some(filtered)) => filtered.clone(),
                 }
             };
-            let ranges = trees::instance_ranges(effective_count, effective_quarters, quarters, share);
+            let ranges = trees::instance_ranges(standing.count, &standing.quarter_starts, quarters, density);
             if ranges.is_empty() {
                 continue;
             }
-            drawn += ranges.iter().map(|(start, end)| (end - start) as usize).sum::<usize>();
-            let slot = self.tree_draws.len() as u32;
-            self.tree_slots.extend_from_slice(&trees::tree_tile_bytes([ox, oy], size, rise, model.contents.height_metres));
-            self.tree_slots.resize((slot as usize + 1) * trees::TREE_TILE_SLOT_BYTES as usize, 0);
-            self.tree_draws.push(TreeDraw { tile: tile_key, slot, ranges, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT, filtered: filtered_buf });
+            let ground = TreeGround { origin: [ox, oy], size, rise };
+            let mut stands_any = false;
+            for (kind, share, model) in self.tree_models.stands(tile) {
+                stands_any = true;
+                let slot = self.tree_draws.len() as u32;
+                self.tree_slots.extend_from_slice(&trees::tree_tile_bytes(ground, share, &model.contents, &self.tree_palettes[kind as usize], zoom));
+                self.tree_slots.resize((slot as usize + 1) * trees::TREE_TILE_SLOT_BYTES as usize, 0);
+                self.tree_draws.push(TreeDraw { kind, slot, buffer: standing.buffer.clone(), byte_offset: standing.byte_offset, ranges: ranges.clone(), stencil: stencil::reference(tile.z) | stencil::SURFACE_MASK_BIT });
+            }
+            if stands_any {
+                self.stats.trees += ranges.iter().map(|(start, end)| (end - start) as usize).sum::<usize>();
+            }
         }
-        self.stats.trees = drawn;
+        // A model is bound once for all its draws.
+        self.tree_draws.sort_by_key(|draw| draw.kind as usize);
     }
 
-    /// The trees' tile uniforms and their frame, once a frame.
-    fn write_trees(&mut self, frame: &Frame, zoom: f64) -> Result<(), VulkanError> {
-        let Some(model) = &self.tree_model else { return Ok(()) };
+    /// The trees' draws' uniforms and their frame, once a frame.
+    fn write_trees(&mut self, frame: &Frame) -> Result<(), VulkanError> {
         if self.tree_draws.is_empty() {
             return Ok(());
         }
@@ -1795,61 +1908,48 @@ impl FlatTilesSubsystem {
             (self.tree_tiles, self.tree_tiles_group) = tree_tiles(&self.device, &self.tree_tile_layout, slots.next_power_of_two())?;
         }
         frame.write(&self.tree_tiles, 0, &self.tree_slots);
-        frame.write(&self.tree_frame_buffer, 0, &trees::tree_frame_bytes(self.light.direction, &self.tree_palette, zoom, &model.contents));
+        frame.write(&self.tree_frame_buffer, 0, &trees::tree_frame_bytes(self.light.direction));
         Ok(())
     }
 
-    /// The trees into the world pass after the buildings: the model's level,
-    /// instanced over each run of a tile's trees.
+    /// The trees into the world pass after the buildings.
     fn encode_trees(&self, pass: &mut Pass<'_>) {
-        let Some(model) = &self.tree_model else { return };
+        self.encode_tree_models(pass, &self.tree_pipeline, true);
+    }
+
+    /// The trees' shadows into the ground's mask, after its own triangle.
+    /// The mask's pass is recorded in a frame with shadows alone.
+    fn encode_tree_shadows(&self, pass: &mut Pass<'_>) {
+        self.encode_tree_models(pass, &self.tree_shadow_pipeline, false);
+    }
+
+    /// Each kind's model at the frame's level, instanced over each run of a
+    /// tile's trees, in the tile's stencil where the pass has one.
+    fn encode_tree_models(&self, pass: &mut Pass<'_>, pipeline: &Pipeline, has_stencil: bool) {
         if self.tree_draws.is_empty() {
             return;
         }
-        let level = model.contents.level(self.tree_level);
-        let vertices = u64::from(level.vertex_offset);
-        let indices = u64::from(level.index_offset);
-        pass.set_pipeline(&self.tree_pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_group(0, &self.standing_group);
-        pass.set_vertex_buffer(0, &model.buffer, vertices);
-        pass.set_index_buffer(&model.buffer, indices, vk::IndexType::UINT16);
+        let mut bound = None;
         for draw in &self.tree_draws {
-            let Some(tree_geometry) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.trees.as_ref().map(|trees| (gpu, trees))) else { continue };
-            let (gpu, geometry) = tree_geometry;
-            pass.set_group_at(1, &self.tree_tiles_group, draw.slot * trees::TREE_TILE_SLOT_BYTES as u32);
-            pass.set_stencil_reference(draw.stencil);
-            if let Some(filtered) = &draw.filtered {
-                pass.set_vertex_buffer(1, filtered, 0);
-            } else {
-                pass.set_vertex_buffer(1, &gpu.buffer, geometry.byte_offset);
+            let Some(model) = self.tree_models.mesh(draw.kind) else { continue };
+            let level = model.contents.level(self.tree_level);
+            if bound != Some(draw.kind) {
+                bound = Some(draw.kind);
+                pass.set_vertex_buffer(0, &model.buffer, u64::from(level.vertex_offset));
+                pass.set_index_buffer(&model.buffer, u64::from(level.index_offset), vk::IndexType::UINT16);
             }
+            pass.set_group_at(1, &self.tree_tiles_group, draw.slot * trees::TREE_TILE_SLOT_BYTES as u32);
+            if has_stencil {
+                pass.set_stencil_reference(draw.stencil);
+            }
+            pass.set_vertex_buffer(1, &draw.buffer, draw.byte_offset);
             for &(start, end) in &draw.ranges {
                 pass.draw_indexed(0..level.index_count, 0, start..end);
             }
         }
     }
-
-    /// The trees' shadow discs on the ground, after the roads, in a frame with shadows.
-    fn encode_tree_shadows(&self, pass: &mut Pass<'_>) {
-        if self.tree_model.is_none() || self.tree_draws.is_empty() || !self.casts_shadows() {
-            return;
-        }
-        pass.set_pipeline(&self.tree_shadow_pipeline);
-        pass.set_group(0, &self.standing_group);
-        for draw in &self.tree_draws {
-            let Some((gpu, geometry)) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.trees.as_ref().map(|trees| (gpu, trees))) else { continue };
-            pass.set_group_at(1, &self.tree_tiles_group, draw.slot * trees::TREE_TILE_SLOT_BYTES as u32);
-            if let Some(filtered) = &draw.filtered {
-                pass.set_vertex_buffer(0, filtered, 0);
-            } else {
-                pass.set_vertex_buffer(0, &gpu.buffer, geometry.byte_offset);
-            }
-            for &(start, end) in &draw.ranges {
-                pass.draw(0..6, start..end);
-            }
-        }
-    }
-
     /// The buildings into the light's windows (`BuildingExtrusionSubsystem.drawCasters`):
     /// each window's draws of what stands in its square, by a record whose
     /// matrix is the light's times the tile's, composed in doubles. With
@@ -1873,8 +1973,9 @@ impl FlatTilesSubsystem {
             relief_signature.hash(&mut contents);
             for source in &self.caster_sources {
                 let [ox, oy, size] = source.square;
+                let buildings = &self.drawn_buildings[source.buildings];
                 // What lies outside the window's square in the light's view casts outside it too.
-                let quarters = buildings::visible_quarters(&window.light_projection_view, ox, oy, size, source.heights, source.quarters, source.by_quarters);
+                let quarters = buildings::visible_quarters(&window.light_projection_view, ox, oy, size, source.heights, source.quarters, buildings.tile.by_quarters());
                 if quarters == 0 {
                     continue;
                 }
@@ -1886,10 +1987,10 @@ impl FlatTilesSubsystem {
                 for value in composed.iter().copied().chain([0.0, source.z_scale, 0.0, 0.0]) {
                     self.records.extend_from_slice(&(value as f32).to_le_bytes());
                 }
-                draws.push((source.tile, quarters, instance, source.lifts));
-                (source.tile, quarters, source.z_scale.to_bits(), source.lifts.is_some()).hash(&mut contents);
+                draws.push((source.buildings, quarters, instance, source.lifts));
+                (buildings.tile.id, source.wrap, quarters, source.z_scale.to_bits(), source.lifts.is_some()).hash(&mut contents);
                 // A building a model stands in for casts no more.
-                self.building_indices.get(&source.tile).map(HiddenIndices::name).hash(&mut contents);
+                buildings.indices.name().hash(&mut contents);
             }
             let light = &window.light_projection_view;
             for caster in &self.relief_casters {
@@ -1932,14 +2033,11 @@ impl FlatTilesSubsystem {
         pass.set_group(1, &self.draws_group);
         // On the plane every draw binds the empty lifts, on the relief each its own.
         let mut lifted: Option<Option<LiftKey>> = None;
-        for &(tile, quarters, instance, lifts) in draws {
-            let Some(gpu) = self.resident.get(&tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
-            let Some(extruded) = &gpu.extruded else { continue };
+        for &(buildings, quarters, instance, lifts) in draws {
             if !self.bind_lifts(pass, &mut lifted, lifts, true) {
                 continue;
             }
-            pass.set_vertex_buffer(0, &gpu.buffer, extruded.vertex_offset);
-            self.draw_buildings(pass, tile, gpu, extruded, quarters, instance);
+            self.drawn_buildings[buildings].draw(pass, quarters, instance);
         }
         self.encode_relief_casters(pass, window);
     }
@@ -2005,33 +2103,13 @@ impl FlatTilesSubsystem {
         pass.set_group(1, &self.draws_group);
         let mut lifted: Option<Option<LiftKey>> = None;
         for draw in &self.building_draws {
-            let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
-            let Some(extruded) = &gpu.extruded else { continue };
+            let buildings = &self.drawn_buildings[draw.buildings];
             if !self.bind_lifts(pass, &mut lifted, draw.lifts, false) {
                 continue;
             }
-            pass.set_group(2, &extruded.styles);
+            pass.set_group(2, &buildings.tile.styles);
             pass.set_stencil_reference(draw.stencil);
-            pass.set_vertex_buffer(0, &gpu.buffer, extruded.vertex_offset);
-            self.draw_buildings(pass, draw.tile, gpu, extruded, draw.quarters, draw.instance);
-        }
-    }
-
-    /// A tile's buildings in the quarters of `quarters`, one draw a run of
-    /// them: from its own indices, or from its working buffer without the
-    /// buildings a model stands in for (`hidden_buildings`).
-    fn draw_buildings(&self, pass: &mut Pass<'_>, tile: TileKey, gpu: &GpuTile, extruded: &super::gpu::ExtrudedGeometry, quarters: u8, instance: u32) {
-        let (buffer, first_index, index_count, starts) = match self.building_indices.get(&tile) {
-            None | Some(HiddenIndices::Whole) => (&gpu.buffer, extruded.first_index, extruded.index_count, &extruded.quarter_index_starts),
-            Some(HiddenIndices::Working { buffer, index_count, quarter_starts }) => (buffer, 0, *index_count, quarter_starts),
-            Some(HiddenIndices::Nothing) => return,
-        };
-        pass.set_index_buffer(buffer, 0, extruded.index_type);
-        for (start, end) in buildings::quarter_runs(starts, (0, index_count), quarters) {
-            let end = end.min(index_count);
-            if end > start {
-                pass.draw_indexed(first_index + start..first_index + end, 0, instance..instance + 1);
-            }
+            buildings.draw(pass, draw.quarters, draw.instance);
         }
     }
 
@@ -2364,6 +2442,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         &[
             RenderLayer::ShadowCasters,
             RenderLayer::FarShadowCasters,
+            RenderLayer::GroundShadowMask,
             RenderLayer::PlacementStencil,
             RenderLayer::BuildingExtrusion,
             RenderLayer::FlatMapSurface,
@@ -2399,6 +2478,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
                 (Slot { tile, wrap: target.tile.wrap }, Rules { lines: target.lines, labels: target.labels, raster })
             })
             .collect();
+        let target_slots: Vec<Slot> = targets.iter().map(|(slot, _)| *slot).collect();
         let flat = on_plane && self.lays_backdrop;
         // The plane's horizon backdrop wants the world tile too.
         let backdrop_slot = (Slot { tile: HORIZON_BACKDROP_TILE, wrap: 0 }, HORIZON_BACKDROP_RULES);
@@ -2461,7 +2541,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         self.raster_textures.end_frame();
         self.stats.raster_tiles = self.raster_textures.count();
         self.stats.raster_bakes = self.raster_bakes.len();
-        self.record_buildings(context, &placements);
+        self.record_buildings(context, &target_slots, &placements);
         // Before the casters: a new map holds none of them.
         self.take_shadow_images(context)?;
         self.record_casters(context);
@@ -2473,7 +2553,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         self.stats.placements = placements.len();
         self.stats.far_targets = far_targets;
         self.stats.draws = self.raster_draws.len() + self.draws.len() + self.placement_draws.len() + self.sphere_draws.len() + self.sphere_marks.len() + self.building_draws.len() + self.tree_draws.len();
-        self.stats.loading = self.loader.is_busy();
+        self.stats.loading = self.loader.is_busy() || self.building_tiles.is_loading();
         self.previous = placements;
 
         // The frame's uniforms and draw records.
@@ -2509,7 +2589,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         if let Some(relief) = &mut self.relief {
             relief.finish(frame)?;
         }
-        self.write_trees(frame, context.planning_zoom)
+        self.write_trees(frame)
     }
 
     fn prepare(&self, device: &Device, frame: &Frame, _context: &FrameContext) {
@@ -2520,6 +2600,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         match layer {
             RenderLayer::ShadowCasters => self.encode_casters(pass, 0),
             RenderLayer::FarShadowCasters => self.encode_casters(pass, 1),
+            RenderLayer::GroundShadowMask => self.encode_tree_shadows(pass),
             RenderLayer::PlacementStencil if self.sphere => self.encode_sphere_marks(pass),
             RenderLayer::GlobeVectorSurface => {
                 self.encode_raster(pass);
@@ -2546,10 +2627,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
                 self.encode_raster(pass);
                 self.encode_draws(pass, &self.draws[..self.roads_start]);
             }
-            RenderLayer::FlatMapRoads => {
-                self.encode_draws(pass, &self.draws[self.roads_start..]);
-                self.encode_tree_shadows(pass);
-            }
+            RenderLayer::FlatMapRoads => self.encode_draws(pass, &self.draws[self.roads_start..]),
             _ => {}
         }
     }
@@ -2557,6 +2635,23 @@ impl RenderSubsystem for FlatTilesSubsystem {
 
 #[cfg(test)]
 mod tests {
+    /// A building tile takes the finest terrain under its ground that holds it whole, of its own world copy.
+    #[test]
+    fn buildings_stand_on_the_finest_terrain_that_holds_their_tile() {
+        use super::*;
+        let t = |z, x, y| T { z, x, y };
+        let placed = |source: T, wrap: i32, displacement: Option<T>| {
+            let slot = Slot { tile: source, wrap };
+            Placement { source, place_in: slot, slot, rules: HORIZON_BACKDROP_RULES, terrain: None, displacement }
+        };
+        let square = Slot { tile: t(14, 40, 80), wrap: 0 };
+        let ground = [placed(t(15, 80, 160), 0, Some(t(12, 10, 20))), placed(t(15, 81, 160), 0, Some(t(13, 20, 40))), placed(t(14, 41, 80), 0, Some(t(14, 41, 80))), placed(t(14, 40, 80), 1, Some(t(14, 40, 80)))];
+        assert_eq!(building_displacement(&ground, square), Some(t(13, 20, 40)));
+        // Terrain of a part of the tile's ground is none for the whole of it.
+        assert_eq!(building_displacement(&[placed(t(15, 80, 160), 0, Some(t(15, 80, 160)))], square), None);
+        assert_eq!(building_displacement(&[placed(t(15, 80, 160), 0, None)], square), None);
+    }
+
     use super::*;
 
     #[test]

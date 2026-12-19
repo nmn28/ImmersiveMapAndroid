@@ -9,8 +9,9 @@
 //!
 //! The ground of the flat map lies on one plane, so its shadow is told by
 //! the pixel alone: the mask is drawn once a frame, at two fifths of the
-//! screen a side, and every layer of the ground reads it with one tap. What
-//! stands on the ground compares with the map itself.
+//! screen a side, and every layer of the ground reads it with one tap. The
+//! trees lay their shadows over it (`tiles/trees.rs`). What stands on the
+//! ground compares with the map itself.
 //!
 //! Each window is drawn whole in every frame that has shadows, by a pass of
 //! its own into its layer.

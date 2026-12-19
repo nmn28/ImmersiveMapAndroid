@@ -23,6 +23,7 @@ use map_renderer::labels::atlases::LabelImages;
 use map_renderer::layers::{FlatShapes, GeoJsonError, Layer, LayerSourceData, LayerSourceError, LayerStyles};
 use map_renderer::pins::{Pin, PinImages};
 use map_renderer::settings::PinShape;
+use map_renderer::tiles::trees::{TreeAssets, TreeKind};
 use map_renderer::{FlightAltitude, FlightRoute, GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
 use ndk::native_window::NativeWindow;
 
@@ -713,16 +714,36 @@ pub fn style_file_space_is_transparent(style_file: Vec<u8>) -> bool {
     MapSettings::from_style_file(&style_file, "en").is_ok_and(|settings| settings.scene.space.is_transparent)
 }
 
+/// What the trees are drawn with, the library's assets from the core's
+/// `map-assets`: a model for each kind of tree (`tree_palm.immtree` and the
+/// others), and the table of where each grows (`tree_zones.imtz`). A kind
+/// with no model is not drawn and the others are, and with no table every
+/// tree is a broadleaf one.
+#[derive(uniffi::Record)]
+pub struct EngineTreeAssets {
+    pub broadleaf: Option<Vec<u8>>,
+    pub palm: Option<Vec<u8>>,
+    pub conifer: Option<Vec<u8>>,
+    pub umbrella_pine: Option<Vec<u8>>,
+    pub acacia: Option<Vec<u8>>,
+    pub zones: Option<Vec<u8>>,
+}
+
+impl EngineTreeAssets {
+    fn into_assets(self) -> TreeAssets {
+        let models = [(TreeKind::Broadleaf, self.broadleaf), (TreeKind::Palm, self.palm), (TreeKind::Conifer, self.conifer), (TreeKind::UmbrellaPine, self.umbrella_pine), (TreeKind::Acacia, self.acacia)];
+        TreeAssets::new(models.into_iter().filter_map(|(kind, model)| Some((kind, Arc::from(model?)))), self.zones.map(Arc::from))
+    }
+}
+
 /// What the app brings to an engine: where its tiles are kept, the
-/// overview, the labels' pictures and fonts, the tree's model.
-fn tile_settings(cache_dir: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, tree_model: Option<Vec<u8>>, settings: &MapSettings) -> TileSettings {
+/// overview, the labels' pictures and fonts, the trees' models.
+fn tile_settings(cache_dir: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, trees: EngineTreeAssets, settings: &MapSettings) -> TileSettings {
     let mut tiles = TileSettings::new(Some(cache_dir.into()));
     if let Some(archive) = overview_archive {
         tiles = tiles.with_overview(Arc::from(archive));
     }
-    if let Some(model) = tree_model {
-        tiles = tiles.with_tree_model(Arc::from(model));
-    }
+    tiles = tiles.with_trees(trees.into_assets());
     tiles = tiles.with_system_fonts(Arc::new(Fonts(fonts)));
     if let Some(poi_sprites) = labels.poi_sprites() {
         // The baked atlases are read only for a file that draws its text from them.
@@ -956,12 +977,11 @@ impl ImmersiveMapEngine {
     /// ships one and the file says so, their labels when `labels` brings
     /// the POI sprites, their text as the file's `labels.glyphs` says: in the
     /// system's fonts, which `fonts` brings, or from the baked atlases of
-    /// `labels`. The trees of the woods and the parks stand when
-    /// `tree_model` brings the model (the library's
-    /// `tree_broadleaf.immtree` asset, from the core's `map-assets`).
+    /// `labels`. The trees of the woods and the parks stand as the models
+    /// and the table of `trees` are there (`EngineTreeAssets`).
     #[uniffi::constructor]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
+    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, trees: EngineTreeAssets) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -973,7 +993,7 @@ impl ImmersiveMapEngine {
         // Before anything is made of the window: with no file there is nothing to draw by.
         let settings = settings_of(&style_file, &system_language)?;
         let (width, height) = (width.max(1) as u32, height.max(1) as u32);
-        let tiles = tile_settings(cache_dir, overview_archive, labels.clone(), fonts, tree_model, &settings);
+        let tiles = tile_settings(cache_dir, overview_archive, labels.clone(), fonts, trees, &settings);
         // Safety: the window is kept beside the engine and dropped after it.
         let engine = unsafe { MapEngine::with_window(window.ptr().as_ptr().cast(), width, height, f64::from(density), &tiles, &settings) }.map_err(|error| failed(error.to_string()))?;
         for line in engine.gpu_report().lines() {
@@ -988,10 +1008,10 @@ impl ImmersiveMapEngine {
     /// takes it, and the two share the tiles kept under `cache_dir`.
     #[uniffi::constructor]
     #[allow(clippy::too_many_arguments)]
-    pub fn offscreen(cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
+    pub fn offscreen(cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, trees: EngineTreeAssets) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let settings = settings_of(&style_file, &system_language)?;
-        let tiles = tile_settings(cache_dir, overview_archive, labels.clone(), fonts, tree_model, &settings);
+        let tiles = tile_settings(cache_dir, overview_archive, labels.clone(), fonts, trees, &settings);
         let engine = MapEngine::offscreen_scaled(width.max(1) as u32, height.max(1) as u32, f64::from(density), &tiles, &settings).map_err(|error| {
             log::error!("the engine could not be made: {error}");
             MapEngineError::Creation { reason: error.to_string() }

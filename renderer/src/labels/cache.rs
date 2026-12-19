@@ -113,8 +113,8 @@ pub struct BaseLabelCache {
     /// Each label's tile record.
     pub tile_slots: Vec<u32>,
     pub uv: Vec<[f32; 2]>,
-    pub roof_height: Vec<f32>,
-    pub lifts_to_roof: Vec<bool>,
+    /// The element whose building each label stands on, 0 for a label on the ground.
+    pub building_feature_id: Vec<u64>,
     /// The collision box's half size in layout points.
     pub half_sizes: Vec<[f32; 2]>,
     pub ranks: BaseLabelRanks,
@@ -180,8 +180,7 @@ impl BaseLabelCache {
         self.tiles = Vec::with_capacity(count);
         self.tile_slots = Vec::with_capacity(count);
         self.uv = Vec::with_capacity(count);
-        self.roof_height = Vec::with_capacity(count);
-        self.lifts_to_roof = Vec::with_capacity(count);
+        self.building_feature_id = Vec::with_capacity(count);
         self.half_sizes = Vec::with_capacity(count);
         self.ranks = BaseLabelRanks::default();
         self.min_camera_zoom = Vec::with_capacity(count);
@@ -193,8 +192,7 @@ impl BaseLabelCache {
             self.tiles.extend(std::iter::repeat_n(tile_record.owner.tile, labels.count));
             self.tile_slots.extend(std::iter::repeat_n(slot as u32, labels.count));
             self.uv.extend_from_slice(&labels.uv);
-            self.roof_height.extend_from_slice(&labels.roof_height);
-            self.lifts_to_roof.extend_from_slice(&labels.lifts_to_roof);
+            self.building_feature_id.extend_from_slice(&labels.building_feature_id);
             self.half_sizes.extend(labels.size_points.iter().map(|size| [size[0] * 0.5, size[1] * 0.5]));
             self.ranks.priority.extend_from_slice(&labels.ranks.priority);
             self.ranks.sort_priority.extend_from_slice(&labels.ranks.sort_priority);

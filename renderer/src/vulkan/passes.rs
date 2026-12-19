@@ -213,7 +213,7 @@ impl FramePass {
             .initial_layout(Layout::SHADER_READ_ONLY_OPTIMAL)
             .final_layout(Layout::SHADER_READ_ONLY_OPTIMAL)];
         let (layout, stages, written) = if has_color {
-            (Layout::COLOR_ATTACHMENT_OPTIMAL, Stage::COLOR_ATTACHMENT_OUTPUT, Access::COLOR_ATTACHMENT_WRITE)
+            (Layout::COLOR_ATTACHMENT_OPTIMAL, Stage::COLOR_ATTACHMENT_OUTPUT, Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE)
         } else {
             (Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS, Access::DEPTH_STENCIL_ATTACHMENT_READ | Access::DEPTH_STENCIL_ATTACHMENT_WRITE)
         };

@@ -93,7 +93,7 @@ class ImmersiveMapSettings private constructor(
 
     /** A change's value as the engine reads it: an archive asset's as the part of the app's package it takes ([ImmersiveMapTileArchive.resolved]). */
     private fun resolved(path: String, value: String, context: Context): String {
-        if (path != TILE_ARCHIVE_URL && path != MODEL_ARCHIVE_URL || value == NULL) return value
+        if (path !in ARCHIVE_URLS || value == NULL) return value
         val location = JSONArray("[$value]").getString(0)
         val resolved = ImmersiveMapTileArchive.resolved(location, context)
         return if (resolved == location) value else resolved.json()
@@ -999,7 +999,7 @@ class ImmersiveMapSettings private constructor(
 
     /**
      * The shadows the sun casts on the flat map: the buildings' on the
-     * ground and on each other, and a soft one under each tree. `strength`
+     * ground and on each other, and each tree's on the ground. `strength`
      * is how dark they are, from the zoom they come in at. `nearCoverageMeters`
      * and `farCoverageMeters` are the ground the sharp near window of the
      * light and the coarse far one reach, `mapResolution` the side of each
@@ -1183,8 +1183,8 @@ class ImmersiveMapSettings private constructor(
      * `modelArchive(null)` turns the models off.
      *
      * The archive is one PMTiles v3 file whose tiles hold models ready for
-     * the GPU, at up to three levels of detail: the zoom 12 tiles the
-     * lightest, zoom 13 the middle ones, zoom 14 the models in full. It is
+     * the GPU, at up to three levels of detail: the zoom 14 tiles the
+     * lightest, zoom 15 the middle ones, zoom 16 the models in full. It is
      * read over HTTP range requests like the map's archive, and apart from
      * it: the models of the tiles in view are requested as the camera
      * moves, kept on disk once loaded, and released from memory when the
@@ -1194,8 +1194,8 @@ class ImmersiveMapSettings private constructor(
      * [ImmersiveMapTileArchive.asset].
      *
      * The models show on the flat map, one level of detail at a time by
-     * the camera zoom, drawn a little nearer than they stand so a model
-     * covers the map's own building under it.
+     * the camera zoom. While a model is drawn, the building of the
+     * building tiles that names it is not ([buildingTiles]).
      *
      * The source alone: how the models load and draw, the zooms of the
      * levels among it, is [modelArchiveSettings], whichever order the two
@@ -1218,18 +1218,17 @@ class ImmersiveMapSettings private constructor(
      * as it is, and the values hold whichever archive [modelArchive]
      * names, before or after it:
      *
-     *     settings.modelArchiveSettings(depthBias = ImmersiveMapZoomCurve(14.0 to 0.08, 15.5 to 0.01))
+     *     settings.modelArchiveSettings(depthBias = minimumZoom = 14.0)
      *
      * [memoryBudgetInBytes] is the GPU memory the loaded model tiles may
      * hold and [diskCacheSizeInBytes] the quota of those kept on disk.
      * [depthBias] draws the models nearer in depth than they stand, by a
-     * share of their distance from the camera, by the camera zoom, so a
-     * model covers the map's own building it stands in for, and a building
-     * well in front of it still covers the model: in the engine's style
-     * files 0.05 at zoom 14 and 0.01 from zoom 15.5.
+     * share of their distance from the camera, by the camera zoom, for an
+     * archive whose models stand over buildings that do not name them. It
+     * is 0 in the engine's style files.
      *
      * The zooms say which level of detail the camera sees. [minimumZoom]
-     * is the camera zoom the models draw from, at the lightest level, 14
+     * is the camera zoom the models draw from, at the lightest level, 13
      * in the engine's style files. [mediumDetailZoom] is the zoom the
      * middle level shows from, 15 in the engine's style files, and
      * [highDetailZoom] the zoom the models show in full from, 16 there.
@@ -1254,6 +1253,57 @@ class ImmersiveMapSettings private constructor(
         "modelArchive.mediumDetailZoom" to mediumDetailZoom?.json(),
         "modelArchive.highDetailZoom" to highDetailZoom?.json(),
         "modelArchive.detailSwitchMargin" to detailSwitchMargin?.json(),
+    )
+
+    // The buildings.
+
+    /**
+     * Takes the map's buildings from tiles by address, or from none:
+     *
+     *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
+     *         .buildingTiles("https://tiles.example.com/buildings/{z}/{x}/{y}.mvt")
+     *
+     * The tiles are of zooms 13, 14 and 15. The buildings of the map's own
+     * tiles are never drawn from zoom 13 on, so `buildingTiles(null)` is a
+     * map without buildings there. The tiles load apart from the map's and
+     * from the models', none waiting for another. Each is kept on disk with
+     * its ETag, and a session asks the host once whether it has changed.
+     * [headers] are added to every request.
+     *
+     * A building may name the model of the model archive that stands in for
+     * it ([modelArchive]): the building is drawn until the model is, and not
+     * drawn while the model is.
+     */
+    fun buildingTiles(tileUrlTemplate: String?, headers: Map<String, String> = emptyMap()) = changed(
+        BUILDING_ARCHIVE_URL to NULL,
+        "buildingTiles.tileURLTemplate" to (tileUrlTemplate?.json() ?: NULL),
+        "buildingTiles.requestHeaders" to JSONObject(headers).toString(),
+    )
+
+    /**
+     * The buildings out of one PMTiles archive on a host, in a file of the
+     * device, or among the app's assets, for a map with no network:
+     *
+     *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
+     *         .tileArchive(ImmersiveMapTileArchive.asset("city.pmtiles"))
+     *         .buildingTiles(ImmersiveMapTileArchive.asset("buildings.pmtiles"))
+     */
+    fun buildingTiles(archive: ImmersiveMapTileArchive, headers: Map<String, String> = emptyMap()) = changed(
+        BUILDING_ARCHIVE_URL to archive.location.json(),
+        "buildingTiles.tileURLTemplate" to NULL,
+        "buildingTiles.requestHeaders" to JSONObject(headers).toString(),
+    )
+
+    /**
+     * How the building tiles load, wherever they come from. A null is left
+     * as it is. [memoryBudgetInBytes] is the GPU memory the loaded tiles
+     * may hold: lower it on a device short of memory.
+     * [diskCacheSizeInBytes] is the quota of those kept on disk: raise it
+     * for an app whose user comes back to many places without a network.
+     */
+    fun buildingTilesSettings(memoryBudgetInBytes: Long? = null, diskCacheSizeInBytes: Long? = null) = changed(
+        "buildingTiles.memoryBudgetInBytes" to memoryBudgetInBytes?.coerceAtLeast(0)?.json(),
+        "buildingTiles.diskCacheSizeInBytes" to diskCacheSizeInBytes?.coerceAtLeast(0)?.json(),
     )
 
     // The picture.
@@ -1292,6 +1342,8 @@ class ImmersiveMapSettings private constructor(
         private const val NULL = "null"
         private const val TILE_ARCHIVE_URL = "tiles.network.tileArchiveURL"
         private const val MODEL_ARCHIVE_URL = "modelArchive.archiveURL"
+        private const val BUILDING_ARCHIVE_URL = "buildingTiles.archiveURL"
+        private val ARCHIVE_URLS = setOf(TILE_ARCHIVE_URL, MODEL_ARCHIVE_URL, BUILDING_ARCHIVE_URL)
 
         /** The values of a ground fog, as the file names them. */
         private val MOUNTAIN_FOG_VALUES = listOf(

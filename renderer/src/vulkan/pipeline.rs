@@ -64,8 +64,6 @@ impl Blend {
     pub const OVER: Blend = Blend([vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA]);
     /// The same of a colour multiplied by its alpha already.
     pub const OVER_PREMULTIPLIED: Blend = Blend([vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA]);
-    /// What is there multiplied by the colour, its alpha kept.
-    pub const MULTIPLIED: Blend = Blend([vk::BlendFactor::DST_COLOR, vk::BlendFactor::ZERO, vk::BlendFactor::ZERO, vk::BlendFactor::ONE]);
     /// Light added to what is there.
     pub const ADDED: Blend = Blend([vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendFactor::ONE]);
 }
@@ -75,6 +73,8 @@ impl Blend {
 pub enum Color {
     Replaced,
     Blended(Blend),
+    /// The smaller of the colour and what is there, each channel on its own.
+    Darkest,
     /// Left as it is: the pipeline marks the stencil alone.
     Kept,
 }
@@ -211,6 +211,7 @@ impl Pipeline {
         let targets = [match description.color {
             Color::Replaced => target,
             Color::Kept => target.color_write_mask(vk::ColorComponentFlags::empty()),
+            Color::Darkest => target.blend_enable(true).color_blend_op(vk::BlendOp::MIN).alpha_blend_op(vk::BlendOp::MIN).src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(vk::BlendFactor::ONE).src_alpha_blend_factor(vk::BlendFactor::ONE).dst_alpha_blend_factor(vk::BlendFactor::ONE),
             Color::Blended(Blend([color_source, color_under, alpha_source, alpha_under])) => target.blend_enable(true).src_color_blend_factor(color_source).dst_color_blend_factor(color_under).src_alpha_blend_factor(alpha_source).dst_alpha_blend_factor(alpha_under),
         }];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(if pass.has_color() { &targets[..] } else { &[] });
