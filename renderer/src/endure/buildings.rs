@@ -21,7 +21,7 @@ use map_geo::projection::{latitude_from_normalized_world_y, world_units_per_mete
 
 use crate::frame::{FrameContext, RenderSubsystem};
 use crate::model_tiles::ModelTilesSubsystem;
-use crate::render_layer::RenderLayer;
+use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::scene_models::math::Volume;
 use crate::tiles::buildings::{STANDING_DEPTH, STANDING_STENCIL};
 use crate::tiles::hidden_buildings::{ArchiveModelFootprint, SharedReplacedBuildings};
@@ -34,10 +34,12 @@ use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, PipelineDescription, Resource, Sampler, VulkanError};
 
 use super::geometry::{
-    compute_vertex_aabb, flat_world_to_geo, is_prop_suppressed_by_model_footprints, mercator_tile_size_meters,
-    parse_endure_tile_key, tile_local_model_matrix, transform_dir, transform_point,
-    validate_procedural_building_buffer,
+    EndureReliefFrame, SurfaceProjection, compute_vertex_aabb, flat_world_to_geo,
+    is_prop_suppressed_by_model_footprints, mercator_tile_size_meters, parse_endure_tile_key,
+    tile_local_model_matrix, transform_dir, transform_point, validate_procedural_building_buffer,
 };
+use super::kits::EndureKitsRenderer;
+use super::overlays::EndureOverlaysRenderer;
 use super::picking::{
     lookup_span_osm_id_in_tile, ray_aabb_intersect, raycast_building_tile_local_with_lifts_and_ordinal,
     resolve_procedural_span_osm_id, unproject_screen_ray,
@@ -45,9 +47,14 @@ use super::picking::{
 use super::types::{
     ENDURE_BUILDING_CAMERA_BYTES, ENDURE_BUILDING_RELIEF_UNIFORM_BYTES, ENDURE_BUILDING_TILE_BYTES,
     ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE, ENDURE_ENVIRONMENT_UNIFORM_BYTES,
-    EndureBuildingStats, EndureEnvironmentConfig, EndureKitBuildingPickSpan, EndurePickKind,
-    EndurePickResult, KIT_MAX_DRAW_DISTANCE_METRES, KIT_MINIMUM_ZOOM,
+    EndureBuildingStats, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig,
+    EndureGpuStats, EndureInstanceInput, EndureKitBuildingPickSpan, EndureMvtRouteHit,
+    EndureOverlayVolume, EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D,
+    EndurePolyline2D, EndureVector2DHit, EndureWeatherConfig, KIT_MAX_DRAW_DISTANCE_METRES,
+    KIT_MINIMUM_ZOOM, KitTileRange, string_id_to_u64,
 };
+use super::water::EndureWaterRenderer;
+use super::weather::EndureWeatherRenderer;
 
 const BUILDINGS_SHADER: &str = "endure/endure-buildings.wgsl";
 
@@ -310,7 +317,10 @@ struct LastPickCamera {
     relief_rise_per_metre: f64,
 }
 
-/// Android Vulkan Endure Run 1 subsystem: procedural buildings + picking + suppression hooks.
+/// Android Vulkan Endure world subsystem (Run 1 + Run 2):
+/// procedural buildings, pack-building kits (IMKT v1/v2), instanced environmental props,
+/// ground water & pool coping, volumetric weather, 3D draped routes & volumes,
+/// 2D GPU pins & user location puck, 2D vector layers, raster overlays, and MVT routes.
 pub struct EndureWorldSubsystem {
     device: Arc<Device>,
     pipelines: BuildingPipelines,
@@ -330,16 +340,25 @@ pub struct EndureWorldSubsystem {
     camera_world_group: Group,
     camera_near_group: Group,
     camera_far_group: Group,
+    building_textures_bytes: u64,
     env: EndureEnvironmentConfig,
     building_tiles: HashMap<String, ProceduralBuildingTile>,
     kit_pick_tiles: HashMap<String, KitPickTile>,
+    explicit_procedural_covered: BTreeSet<(i32, i32, i32)>,
     lru_clock: u64,
     drawn_keys: Vec<String>,
     caster_keys: [Vec<String>; 2],
     casters: SharedCasters,
     replaced: SharedReplacedBuildings,
     last_camera: Option<LastPickCamera>,
+    has_flat_frame: bool,
     stats: EndureBuildingStats,
+
+    // Run 2 subsystems
+    kits: EndureKitsRenderer,
+    water: EndureWaterRenderer,
+    weather: EndureWeatherRenderer,
+    overlays: EndureOverlaysRenderer,
 }
 
 impl EndureWorldSubsystem {
@@ -355,8 +374,8 @@ impl EndureWorldSubsystem {
         let env_buffer = Buffer::per_frame(device, "endure env", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_ENVIRONMENT_UNIFORM_BYTES)?;
 
         let white = [255u8, 255, 255, 255];
-        let (palette_image, _) = upload_srgb_texture_no_mips(device, "endure default palette", &white, 1, 1)?;
-        let (facade_image, _) = upload_srgb_mipmapped_texture(device, "endure default facade", &white, 1, 1)?;
+        let (palette_image, pal_b) = upload_srgb_texture_no_mips(device, "endure default palette", &white, 1, 1)?;
+        let (facade_image, fac_b) = upload_srgb_mipmapped_texture(device, "endure default facade", &white, 1, 1)?;
         let dummy_relief_image = Image::sampled(device, "endure dummy relief", vk::Format::R32_SFLOAT, 1, 1, Some(&0.0f32.to_le_bytes()))?;
 
         let palette_sampler = Sampler::nearest(device)?;
@@ -381,6 +400,11 @@ impl EndureWorldSubsystem {
         let camera_near_group = make_cam_group(&camera_near_buffer, "endure cam near")?;
         let camera_far_group = make_cam_group(&camera_far_buffer, "endure cam far")?;
 
+        let kits = EndureKitsRenderer::new(device, pass, caster_pass, &env_buffer)?;
+        let water = EndureWaterRenderer::new(device, pass, &env_buffer)?;
+        let weather = EndureWeatherRenderer::new(device, pass, &env_buffer)?;
+        let overlays = EndureOverlaysRenderer::new(device, pass, &env_buffer)?;
+
         Ok(Self {
             device: device.clone(),
             pipelines,
@@ -400,16 +424,23 @@ impl EndureWorldSubsystem {
             camera_world_group,
             camera_near_group,
             camera_far_group,
+            building_textures_bytes: pal_b + fac_b,
             env: EndureEnvironmentConfig::default(),
             building_tiles: HashMap::new(),
             kit_pick_tiles: HashMap::new(),
+            explicit_procedural_covered: BTreeSet::new(),
             lru_clock: 0,
             drawn_keys: Vec::new(),
             caster_keys: [Vec::new(), Vec::new()],
             casters,
             replaced,
             last_camera: None,
+            has_flat_frame: true,
             stats: EndureBuildingStats::default(),
+            kits,
+            water,
+            weather,
+            overlays,
         })
     }
 
@@ -422,13 +453,18 @@ impl EndureWorldSubsystem {
         self.env
     }
 
+    pub fn set_highlighted_building_seed(&mut self, seed: f32) {
+        self.env.highlight_seed = seed;
+    }
+
     /// Uploads procedural building palette v4 texture (sRGB, Nearest + ClampToEdge) and
     /// facade atlas v2 texture (sRGB, straight-alpha linear mipmap chain, Linear + MipmapLinear).
     pub fn set_procedural_building_textures(&mut self, palette_rgba: &[u8], pal_w: u32, pal_h: u32, facade_rgba: &[u8], fac_w: u32, fac_h: u32) -> Result<(), VulkanError> {
-        let (palette_image, _) = upload_srgb_texture_no_mips(&self.device, "endure palette v4", palette_rgba, pal_w, pal_h)?;
-        let (facade_image, _) = upload_srgb_mipmapped_texture(&self.device, "endure facade atlas v2", facade_rgba, fac_w, fac_h)?;
+        let (palette_image, pal_b) = upload_srgb_texture_no_mips(&self.device, "endure palette v4", palette_rgba, pal_w, pal_h)?;
+        let (facade_image, fac_b) = upload_srgb_mipmapped_texture(&self.device, "endure facade atlas v2", facade_rgba, fac_w, fac_h)?;
         self.palette_image = palette_image;
         self.facade_image = facade_image;
+        self.building_textures_bytes = pal_b + fac_b;
         let rebuild = |cam_buf: &Buffer, name: &str| -> Result<Group, VulkanError> {
             Group::new(
                 &self.camera_layout,
@@ -548,10 +584,12 @@ impl EndureWorldSubsystem {
         Ok(())
     }
 
-    pub fn remove_procedural_building_tile(&mut self, key: &str) {
-        if self.building_tiles.remove(key).is_some() {
+    pub fn remove_procedural_building_tile(&mut self, key: &str) -> bool {
+        let removed = self.building_tiles.remove(key).is_some();
+        if removed {
             self.sync_procedural_covered_tiles();
         }
+        removed
     }
 
     /// Registers or replaces per-building kit pick spans for a tile (so kit buildings return
@@ -572,6 +610,274 @@ impl EndureWorldSubsystem {
 
     pub fn stats(&self) -> EndureBuildingStats {
         self.stats
+    }
+
+    // ---- Run 2 Kit Tiles & Instanced Props delegation ----
+
+    pub fn set_kit_palette_rgba(&mut self, palette_id: String, rgba: &[u8], w: u32, h: u32) -> Result<(), VulkanError> {
+        self.kits.set_kit_palette_rgba(palette_id, rgba, w, h)
+    }
+
+    pub fn register_kit_module(&mut self, module_key: String, palette_id: String, vertices: &[f32], std_indices: &[u32], night_indices: &[u32]) -> Result<(), String> {
+        self.kits.register_kit_module(module_key, palette_id, vertices, std_indices, night_indices)
+    }
+
+    pub fn has_kit_module(&self, module_key: &str) -> bool {
+        self.kits.has_kit_module(module_key)
+    }
+
+    pub fn load_kit_pack_immkit(&mut self, pack_id: String, bytes: Vec<u8>) -> Result<usize, String> {
+        self.kits.load_kit_pack_immkit(pack_id, bytes)
+    }
+
+    pub fn has_kit_pack_immkit(&self, pack_id: &str) -> bool {
+        self.kits.has_kit_pack_immkit(pack_id)
+    }
+
+    pub fn register_kit_module_from_immkit(&mut self, pack_id: &str, module_id: &str, module_key: String, palette_id: String) -> Result<(), String> {
+        self.kits.register_kit_module_from_immkit(pack_id, module_id, module_key, palette_id)
+    }
+
+    pub fn unload_kit_pack_immkit(&mut self, pack_id: &str) -> bool {
+        self.kits.unload_kit_pack_immkit(pack_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_kit_module_immkit_v2_chunk(
+        &mut self,
+        module_key: String,
+        palette_id: String,
+        vertex_count: u32,
+        std_index_count: u32,
+        night_index_count: u32,
+        codec: u32,
+        chunk_bytes: &[u8],
+    ) -> Result<(), String> {
+        self.kits.register_kit_module_immkit_v2_chunk(module_key, palette_id, vertex_count, std_index_count, night_index_count, codec, chunk_bytes)
+    }
+
+    pub fn set_kit_mesh_budget_bytes(&mut self, budget_bytes: u64) {
+        self.kits.set_kit_mesh_budget_bytes(budget_bytes);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_kit_tile_instances(
+        &mut self,
+        tile_key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        instances: &[f32],
+        ranges: Vec<KitTileRange>,
+        building_spans: Vec<EndureKitBuildingPickSpan>,
+    ) -> Result<(), String> {
+        self.kits.upsert_kit_tile_instances(tile_key, tile_lat, tile_lng, instances, ranges, building_spans)
+    }
+
+    pub fn remove_kit_tile_instances(&mut self, tile_key: &str) -> bool {
+        self.kits.remove_kit_tile_instances(tile_key)
+    }
+
+    pub fn clear_kit_tile_instances(&mut self) {
+        self.kits.clear_kit_tile_instances();
+    }
+
+    pub fn kit_drawn_instances_last_frame(&self) -> u32 {
+        self.kits.kit_drawn_instances_last_frame()
+    }
+
+    pub fn register_instanced_mesh(&mut self, asset_id: String, vertices: &[f32], indices: &[u32], texture_rgba: Option<(&[u8], u32, u32)>) -> Result<(), String> {
+        self.kits.register_instanced_mesh(asset_id, vertices, indices, texture_rgba)
+    }
+
+    pub fn set_instanced_batch(&mut self, batch_key: String, asset_id: String, instances: Vec<EndureInstanceInput>) -> Result<(), String> {
+        self.kits.set_instanced_batch(batch_key, asset_id, instances)
+    }
+
+    pub fn remove_instanced_batch(&mut self, batch_key: &str) -> bool {
+        self.kits.remove_instanced_batch(batch_key)
+    }
+
+    pub fn drawn_prop_count(&self) -> u32 {
+        self.kits.drawn_prop_count()
+    }
+
+    // ---- Run 2 Water delegation ----
+
+    pub fn upsert_ground_water_tile(&mut self, key: String, tile_lat: f64, tile_lng: f64, vertices: &[f32], indices: &[u32]) -> Result<(), String> {
+        self.water.upsert_ground_water_tile(key, tile_lat, tile_lng, vertices, indices)
+    }
+
+    pub fn remove_ground_water_tile(&mut self, key: &str) -> bool {
+        self.water.remove_ground_water_tile(key)
+    }
+
+    // ---- Run 2 Weather delegation ----
+
+    pub fn set_weather_state(&mut self, config: EndureWeatherConfig) {
+        self.env.cloud_cover = config.cloud_cover;
+        self.env.rain_intensity = config.precip_intensity;
+        self.env.lightning_flash = config.lightning_flash;
+        self.weather.set_weather_state(config);
+    }
+
+    // ---- Run 2 Overlays (3D routes/volumes, 2D pins/location/vectors, raster, MVT routes) ----
+
+    pub fn set_draped_routes(&mut self, routes: Vec<EndureDrapedRoute>) {
+        self.overlays.set_draped_routes(routes);
+    }
+
+    pub fn set_overlay_volumes(&mut self, volumes: Vec<EndureOverlayVolume>) {
+        self.overlays.set_overlay_volumes(volumes);
+    }
+
+    pub fn set_pins_2d(&mut self, pins: Vec<EndurePin2D>) {
+        self.overlays.set_pins_2d(pins);
+    }
+
+    pub fn pick_pin_2d(&self, screen_x: f32, screen_y: f32) -> Option<EndurePin2D> {
+        self.overlays.pick_pin_2d(screen_x, screen_y)
+    }
+
+    pub fn set_user_location(&mut self, lng: f64, lat: f64, accuracy_m: f32, heading_deg: Option<f32>, visible: bool) {
+        self.overlays.set_user_location(lng, lat, accuracy_m, heading_deg, visible);
+    }
+
+    pub fn set_geojson_polygons_2d(&mut self, layer_id: String, polygons: Vec<EndurePolygon2D>) {
+        self.overlays.set_geojson_polygons_2d(layer_id, polygons);
+    }
+
+    pub fn set_polylines_2d(&mut self, layer_id: String, polylines: Vec<EndurePolyline2D>) {
+        self.overlays.set_polylines_2d(layer_id, polylines);
+    }
+
+    pub fn set_circles_2d(&mut self, layer_id: String, circles: Vec<EndureCircle2D>) {
+        self.overlays.set_circles_2d(layer_id, circles);
+    }
+
+    pub fn remove_vector_layer_2d(&mut self, layer_id: &str) -> bool {
+        self.overlays.remove_vector_layer_2d(layer_id)
+    }
+
+    pub fn pick_vector_layer_2d(&self, screen_x: f32, screen_y: f32, radius_px: f32) -> Option<EndureVector2DHit> {
+        self.overlays.pick_vector_layer_2d(screen_x, screen_y, radius_px)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_raster_overlay(&mut self, id: String, url_template: String, min_zoom: u8, max_zoom: u8, opacity: f32, fade_start_zoom: f32, fade_end_zoom: f32, visible: bool) {
+        self.overlays.set_raster_overlay(id, url_template, min_zoom, max_zoom, opacity, fade_start_zoom, fade_end_zoom, visible);
+    }
+
+    pub fn remove_raster_overlay(&mut self, id: &str) -> bool {
+        self.overlays.remove_raster_overlay(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_raster_overlay_tile_rgba(&mut self, overlay_id: &str, z: u8, x: u32, y: u32, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+        self.overlays.upsert_raster_overlay_tile_rgba(overlay_id, z, x, y, width, height, rgba)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_mvt_route_overlay(
+        &mut self,
+        id: String,
+        url_template: String,
+        source_layer: String,
+        min_zoom: u8,
+        max_zoom: u8,
+        visible: bool,
+        filter_activity_types: Vec<String>,
+        selected_route_ids: Vec<String>,
+    ) {
+        self.overlays.set_mvt_route_overlay(id, url_template, source_layer, min_zoom, max_zoom, visible, filter_activity_types, selected_route_ids);
+    }
+
+    pub fn refresh_mvt_route_overlay(&mut self, id: &str) -> bool {
+        self.overlays.refresh_mvt_route_overlay(id)
+    }
+
+    pub fn remove_mvt_route_overlay(&mut self, id: &str) -> bool {
+        self.overlays.remove_mvt_route_overlay(id)
+    }
+
+    pub fn upsert_mvt_route_tile_bytes(&mut self, overlay_id: &str, z: u8, x: u32, y: u32, pbf_bytes: &[u8]) -> Result<usize, String> {
+        self.overlays.upsert_mvt_route_tile_bytes(overlay_id, z, x, y, pbf_bytes)
+    }
+
+    pub fn pick_mvt_routes(&self, screen_x: f32, screen_y: f32, radius_px: f32) -> Vec<EndureMvtRouteHit> {
+        self.overlays.pick_mvt_routes(screen_x, screen_y, radius_px)
+    }
+
+    pub fn set_procedural_covered_tiles(&mut self, tiles: Vec<(i32, i32, i32)>) {
+        self.explicit_procedural_covered = tiles.into_iter().collect();
+        self.sync_procedural_covered_tiles();
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.overlays.is_loading()
+    }
+
+    pub fn has_ambient_animation(&self) -> bool {
+        self.water.has_tiles()
+            || self.weather.has_ambient_animation()
+            || self.kits.has_wind_sway()
+            || self.overlays.has_ambient_animation()
+    }
+
+    pub fn building_and_water_gpu_bytes(&self) -> u64 {
+        let b: u64 = self.building_tiles.values().map(|t| t.byte_size).sum();
+        b + self.building_textures_bytes + self.water.gpu_bytes()
+    }
+
+    pub fn gpu_stats(&self, basemap_resident_tiles: u32, frame_count: u64) -> EndureGpuStats {
+        let building_and_water_bytes = self.building_and_water_gpu_bytes();
+        let ks = self.kits.stats();
+        let props_and_other_bytes = ks.props_bytes + self.weather.gpu_bytes() + self.overlays.gpu_bytes();
+        let total_bytes = building_and_water_bytes
+            + ks.kit_palette_bytes
+            + ks.kit_module_bytes
+            + ks.kit_tile_instance_bytes
+            + props_and_other_bytes;
+        let buffer_count = (self.building_tiles.len() * 5) as u32 + self.water.buffer_count() + ks.buffer_count;
+        let texture_count = 2 + ks.texture_count;
+        let tile_count = (self.building_tiles.len() + self.water.tile_count()) as u32 + ks.kit_tile_count + basemap_resident_tiles;
+        EndureGpuStats {
+            building_and_water_bytes,
+            kit_palette_bytes: ks.kit_palette_bytes,
+            kit_palette_count: ks.kit_palette_count,
+            kit_module_bytes: ks.kit_module_bytes,
+            kit_module_count: ks.kit_module_count,
+            kit_tile_instance_bytes: ks.kit_tile_instance_bytes,
+            kit_tile_count: ks.kit_tile_count,
+            kit_instance_count: ks.kit_instance_count,
+            kit_drawn_instances_last_frame: ks.kit_drawn_instances_last_frame,
+            kit_module_evictions_total: ks.kit_module_evictions_total,
+            kit_cpu_pack_bytes: ks.kit_cpu_pack_bytes,
+            kit_module_refcounted_count: ks.kit_module_refcounted_count,
+            props_and_other_bytes,
+            total_bytes,
+            gpu_memory_bytes: total_bytes,
+            buffer_count,
+            texture_count,
+            tile_count,
+            frame_count,
+        }
+    }
+
+    pub fn gpu_bytes(&self) -> u64 {
+        self.gpu_stats(0, 0).total_bytes
+    }
+
+    pub fn clear(&mut self) {
+        self.building_tiles.clear();
+        self.kit_pick_tiles.clear();
+        self.explicit_procedural_covered.clear();
+        self.drawn_keys.clear();
+        self.caster_keys.iter_mut().for_each(Vec::clear);
+        self.kits.clear();
+        self.water.clear();
+        self.weather.clear();
+        self.overlays.clear();
+        self.sync_procedural_covered_tiles();
     }
 
     /// Footprint suppression helper exposed for Run 1/Run 2 Endure instanced props.
@@ -605,11 +911,17 @@ impl EndureWorldSubsystem {
     }
 
     fn sync_procedural_covered_tiles(&self) {
-        let covered: BTreeSet<(i32, i32, i32)> = self.building_tiles.values().filter_map(|t| t.parsed_tile.map(|pt| (pt.z, pt.x, pt.y))).collect();
+        let mut covered: BTreeSet<(i32, i32, i32)> = self.building_tiles.values().filter_map(|t| t.parsed_tile.map(|pt| (pt.z, pt.x, pt.y))).collect();
+        covered.extend(self.explicit_procedural_covered.iter().copied());
         self.replaced.lock().expect("the replaced buildings").set_procedural_covered_tiles(covered);
     }
 
     fn lookup_span_osm_id_at_geo(&self, lng: f64, lat: f64) -> Option<u64> {
+        for kt in self.kits.kit_tiles.values() {
+            if let Some(id) = lookup_span_osm_id_in_tile(kt.tile_lat, kt.tile_lng, &kt.building_spans, lng, lat) {
+                return Some(id);
+            }
+        }
         for kt in self.kit_pick_tiles.values() {
             if let Some(id) = lookup_span_osm_id_in_tile(kt.tile_lat, kt.tile_lng, &kt.building_spans, lng, lat) {
                 return Some(id);
@@ -623,11 +935,45 @@ impl EndureWorldSubsystem {
         None
     }
 
-    /// Nearest-hit ray picking across `{kit building spans, archive/landmark models, procedural buildings}` -> `Terrain`.
+    /// Nearest-hit picking across 2D pins, MVT routes, instanced props, kit tiles/spans,
+    /// archive/landmark models, procedural buildings, ground water, and terrain.
     pub fn pick_with_models(&self, screen_x: f32, screen_y: f32, viewport_w: u32, viewport_h: u32, model_tiles: Option<&ModelTilesSubsystem>) -> Option<EndurePickResult> {
+        // 0a. 2D GPU pins (screen-space priority).
+        if let Some(pin) = self.overlays.pick_pin_2d(screen_x, screen_y) {
+            return Some(EndurePickResult {
+                kind: EndurePickKind::Pin2D,
+                id: string_id_to_u64(&pin.id),
+                seed: 0.0,
+                tile_key: pin.id,
+                lng: pin.lng,
+                lat: pin.lat,
+                elev_m: 0.0,
+                distance_m: 0.0,
+                model_id: String::new(),
+                landmark_slug: String::new(),
+            });
+        }
+
+        // 0b. Secondary MVT routes within 22px tap radius.
+        if let Some(route) = self.overlays.pick_mvt_routes(screen_x, screen_y, 22.0).into_iter().next() {
+            return Some(EndurePickResult {
+                kind: EndurePickKind::RouteMvt,
+                id: string_id_to_u64(&route.id),
+                seed: 0.0,
+                tile_key: route.id,
+                lng: 0.0,
+                lat: 0.0,
+                elev_m: 0.0,
+                distance_m: 0.0,
+                model_id: String::new(),
+                landmark_slug: String::new(),
+            });
+        }
+
         let cam = self.last_camera?;
         let (ray_origin, ray_dir) = unproject_screen_ray(screen_x, screen_y, viewport_w, viewport_h, &cam.cpu_projection_view, cam.eye)?;
         let meters_per_unit = 1.0 / cam.world_units_per_meter.max(1e-12);
+        let relief = EndureReliefFrame { is_active: cam.relief_active, datum_metres: cam.relief_datum_metres, rise_per_metre: cam.relief_rise_per_metre };
 
         let mut best_solid: Option<(f64, EndurePickResult)> = None;
         let mut consider_solid = |t_world: f64, res: EndurePickResult| {
@@ -635,6 +981,17 @@ impl EndureWorldSubsystem {
                 best_solid = Some((t_world, res));
             }
         };
+
+        // 1. Instanced environmental props.
+        let footprints = self.replaced.lock().expect("the replaced buildings").model_footprints.clone();
+        if let Some((t, res)) = self.kits.pick_props(ray_origin, ray_dir, &cam.flat, relief, meters_per_unit, &footprints) {
+            consider_solid(t, res);
+        }
+
+        // 1a-0. Pack-building kit tiles (`upsert_kit_tile_instances`).
+        if let Some((t, res)) = self.kits.pick_kit_tiles(ray_origin, ray_dir, cam.eye, &cam.flat, relief, cam.planning_zoom, meters_per_unit) {
+            consider_solid(t, res);
+        }
 
         // 1a. Kit building spans (respecting KIT_MINIMUM_ZOOM 14.5 & KIT_MAX_DRAW_DISTANCE_METRES 600 m).
         if cam.planning_zoom >= KIT_MINIMUM_ZOOM {
@@ -759,6 +1116,11 @@ impl EndureWorldSubsystem {
             }
         }
         if let Some((_, res)) = best_solid {
+            return Some(res);
+        }
+
+        // 1d. Ground water & pool tiles.
+        if let Some((_, res)) = self.water.pick(ray_origin, ray_dir, &cam.flat, meters_per_unit) {
             return Some(res);
         }
 
@@ -945,7 +1307,26 @@ impl RenderSubsystem for EndureWorldSubsystem {
     }
 
     fn layers(&self) -> &'static [RenderLayer] {
-        &[RenderLayer::ShadowCasters, RenderLayer::FarShadowCasters, RenderLayer::BuildingExtrusion]
+        &[
+            RenderLayer::ShadowCasters,
+            RenderLayer::FarShadowCasters,
+            RenderLayer::BuildingExtrusion,
+            RenderLayer::SceneModels,
+            RenderLayer::AppLayers,
+            RenderLayer::Pins,
+        ]
+    }
+
+    fn contribute_availability(&self, availability: &mut RenderPassAvailability) {
+        if self.has_flat_frame && self.kits.has_any_world_draws() {
+            availability.scene_models_enabled = true;
+        }
+        if (self.has_flat_frame && (self.water.has_tiles() || self.weather.has_ambient_animation())) || self.overlays.has_app_layers() {
+            availability.app_layers_enabled = true;
+        }
+        if self.overlays.has_pins() {
+            availability.pins_enabled = true;
+        }
     }
 
     fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
@@ -956,18 +1337,13 @@ impl RenderSubsystem for EndureWorldSubsystem {
         let lat_rad = latitude_from_normalized_world_y(view.presentation.camera_state.center_world_mercator[1]);
         let wupm = world_units_per_meter(lat_rad, flat.render_map_size);
         let meters_per_unit = (1.0 / wupm.max(1e-12)) as f32;
+        self.has_flat_frame = view.presentation.surface_mode == SurfaceMode::Flat;
 
         let (relief_active, relief_datum_metres, relief_rise_per_metre) = context
             .ground
-            .and_then(|g| {
-                let guard = g.lock().ok()?;
-                if !guard.is_active() {
-                    return None;
-                }
-                let lift = self.building_tiles.values().find_map(|t| t.parsed_tile.and_then(|pt| guard.tile_lift_or_ancestor(pt, 0)));
-                lift.map(|l| (true, l.datum_metres(), l.rise_per_metre()))
-            })
+            .and_then(|g| g.lock().ok().map(|guard| guard.frame_params()))
             .unwrap_or((false, 0.0, 0.0));
+        let relief = EndureReliefFrame { is_active: relief_active, datum_metres: relief_datum_metres, rise_per_metre: relief_rise_per_metre };
 
         self.last_camera = Some(LastPickCamera {
             cpu_projection_view: view.camera.projection_view,
@@ -980,82 +1356,123 @@ impl RenderSubsystem for EndureWorldSubsystem {
             relief_rise_per_metre,
         });
 
+        let aspect = (context.draw_width.max(1) as f32) / (context.draw_height.max(1) as f32);
+        frame.write(&self.env_buffer, 0, &self.env.to_uniform_bytes(context.time_seconds as f32, meters_per_unit, aspect));
+
+        // Overlays (2D pins, vector layers, raster overlays, MVT routes + Flat 3D routes/volumes).
+        let proj = SurfaceProjection::from_frame(view.presentation, &view.camera, context.draw_width, context.draw_height, context.pixels_per_point, relief);
+        self.overlays.update(context, frame, flat, meters_per_unit, relief, proj)?;
+
         let resident_bytes: u64 = self.building_tiles.values().map(|t| t.byte_size).sum();
-        if view.presentation.surface_mode != SurfaceMode::Flat || self.building_tiles.is_empty() {
+        if !self.has_flat_frame {
             self.stats = EndureBuildingStats { resident_tiles: self.building_tiles.len(), resident_bytes, drawn_tiles: 0 };
             *self.casters.lock().expect("endure casters") = Default::default();
             return Ok(());
         }
 
-        let aspect = (context.draw_width.max(1) as f32) / (context.draw_height.max(1) as f32);
-        frame.write(&self.env_buffer, 0, &self.env.to_uniform_bytes(context.time_seconds as f32, meters_per_unit, aspect));
-
-        let near_pv = context.shadows.map(|s| s.near.light_projection_view).unwrap_or(matrix::IDENTITY);
-        let far_pv = context.shadows.and_then(|s| s.far.as_ref().map(|f| f.light_projection_view)).unwrap_or(near_pv);
-        frame.write(&self.camera_world_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &near_pv));
-        frame.write(&self.camera_near_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &near_pv));
-        frame.write(&self.camera_far_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &far_pv));
-
-        self.update_tile_relief_lifts(context, frame)?;
-
-        let frustum = Volume::new(&view.camera.projection_view);
-        let light_volumes = [
-            context.shadows.map(|s| Volume::new(&s.near.light_projection_view)),
-            context.shadows.and_then(|s| s.far.as_ref().map(|f| Volume::new(&f.light_projection_view))),
-        ];
         let mut caster_hashes = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
+        let mut has_casters = [false, false];
 
-        let mut keys: Vec<String> = self.building_tiles.keys().cloned().collect();
-        keys.sort_unstable();
-        for key in keys {
-            let Some(tile) = self.building_tiles.get_mut(&key) else { continue };
-            let (model, origin, u) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, flat);
-            let mut visible_world = true;
-            let mut center_and_radius = None;
-            if let Some((lmin, lmax)) = tile.local_aabb {
-                let min_w = [origin[0] + f64::from(lmin[0]) * u, origin[1] + f64::from(lmin[1]) * u, f64::from(lmin[2]) * u];
-                let max_w = [origin[0] + f64::from(lmax[0]) * u, origin[1] + f64::from(lmax[1]) * u, f64::from(lmax[2]) * u];
-                let c = [(min_w[0] + max_w[0]) * 0.5, (min_w[1] + max_w[1]) * 0.5, (min_w[2] + max_w[2]) * 0.5];
-                let r = ((max_w[0] - min_w[0]).powi(2) + (max_w[1] - min_w[1]).powi(2) + (max_w[2] - min_w[2]).powi(2)).sqrt() * 0.5;
-                if r > 0.0 {
-                    visible_world = frustum.holds_sphere(c, r);
-                    center_and_radius = Some((c, r));
-                }
-            }
-            let mut casts_any = false;
-            if tile.opaque_index_buffer.is_some() {
-                for (w_idx, lvol) in light_volumes.iter().enumerate() {
-                    let Some(lvol) = lvol else { continue };
-                    let visible_light = center_and_radius.is_none_or(|(c, r)| lvol.holds_sphere(c, r));
-                    if visible_light {
-                        self.caster_keys[w_idx].push(key.clone());
-                        key.hash(&mut caster_hashes[w_idx]);
-                        tile.relief_signature.hash(&mut caster_hashes[w_idx]);
-                        casts_any = true;
+        // 1. Procedural buildings.
+        if !self.building_tiles.is_empty() {
+            let near_pv = context.shadows.map(|s| s.near.light_projection_view).unwrap_or(matrix::IDENTITY);
+            let far_pv = context.shadows.and_then(|s| s.far.as_ref().map(|f| f.light_projection_view)).unwrap_or(near_pv);
+            frame.write(&self.camera_world_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &near_pv));
+            frame.write(&self.camera_near_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &near_pv));
+            frame.write(&self.camera_far_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &far_pv));
+
+            self.update_tile_relief_lifts(context, frame)?;
+
+            let frustum = Volume::new(&view.camera.projection_view);
+            let light_volumes = [
+                context.shadows.map(|s| Volume::new(&s.near.light_projection_view)),
+                context.shadows.and_then(|s| s.far.as_ref().map(|f| Volume::new(&f.light_projection_view))),
+            ];
+
+            let mut keys: Vec<String> = self.building_tiles.keys().cloned().collect();
+            keys.sort_unstable();
+            for key in keys {
+                let Some(tile) = self.building_tiles.get_mut(&key) else { continue };
+                let (model, origin, u) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, flat);
+                let mut visible_world = true;
+                let mut center_and_radius = None;
+                if let Some((lmin, lmax)) = tile.local_aabb {
+                    let min_w = [origin[0] + f64::from(lmin[0]) * u, origin[1] + f64::from(lmin[1]) * u, f64::from(lmin[2]) * u];
+                    let max_w = [origin[0] + f64::from(lmax[0]) * u, origin[1] + f64::from(lmax[1]) * u, f64::from(lmax[2]) * u];
+                    let c = [(min_w[0] + max_w[0]) * 0.5, (min_w[1] + max_w[1]) * 0.5, (min_w[2] + max_w[2]) * 0.5];
+                    let r = ((max_w[0] - min_w[0]).powi(2) + (max_w[1] - min_w[1]).powi(2) + (max_w[2] - min_w[2]).powi(2)).sqrt() * 0.5;
+                    if r > 0.0 {
+                        visible_world = frustum.holds_sphere(c, r);
+                        center_and_radius = Some((c, r));
                     }
                 }
-            }
-            if visible_world || casts_any {
-                frame.write(&tile.tile_uniform, 0, &pack_building_tile(&model, [origin[0] as f32, origin[1] as f32, origin[2] as f32, u as f32]));
-            }
-            if visible_world {
-                self.lru_clock += 1;
-                tile.last_used = self.lru_clock;
-                self.drawn_keys.push(key);
+                let mut casts_any = false;
+                if tile.opaque_index_buffer.is_some() {
+                    for (w_idx, lvol) in light_volumes.iter().enumerate() {
+                        let Some(lvol) = lvol else { continue };
+                        let visible_light = center_and_radius.is_none_or(|(c, r)| lvol.holds_sphere(c, r));
+                        if visible_light {
+                            self.caster_keys[w_idx].push(key.clone());
+                            key.hash(&mut caster_hashes[w_idx]);
+                            tile.relief_signature.hash(&mut caster_hashes[w_idx]);
+                            has_casters[w_idx] = true;
+                            casts_any = true;
+                        }
+                    }
+                }
+                if visible_world || casts_any {
+                    frame.write(&tile.tile_uniform, 0, &pack_building_tile(&model, [origin[0] as f32, origin[1] as f32, origin[2] as f32, u as f32]));
+                }
+                if visible_world {
+                    self.lru_clock += 1;
+                    tile.last_used = self.lru_clock;
+                    self.drawn_keys.push(key);
+                }
             }
         }
         self.stats = EndureBuildingStats { resident_tiles: self.building_tiles.len(), resident_bytes, drawn_tiles: self.drawn_keys.len() };
+
+        // 2. Pack-building kit tiles & instanced environmental props.
+        let (footprints, footprints_version) = {
+            let rb = self.replaced.lock().expect("the replaced buildings");
+            (rb.model_footprints.clone(), rb.footprints_version)
+        };
+        self.kits.update(context, frame, flat, wupm, meters_per_unit, relief, &footprints, footprints_version, &mut caster_hashes, &mut has_casters)?;
+
+        // 3. Ground water & pool coping tiles.
+        self.water.update(context, frame, flat, meters_per_unit)?;
+
+        // 4. Volumetric weather (clouds, precip, lightning).
+        self.weather.update(context, frame, flat, wupm, meters_per_unit, relief)?;
+
         let mut casters = self.casters.lock().expect("endure casters");
-        casters.casts = [!self.caster_keys[0].is_empty(), !self.caster_keys[1].is_empty()];
+        casters.casts = has_casters;
         casters.contents = caster_hashes.map(|h| h.finish());
         Ok(())
     }
 
     fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, _context: &FrameContext) {
         match layer {
-            RenderLayer::BuildingExtrusion => self.encode_world(pass),
-            RenderLayer::ShadowCasters => self.encode_casters(pass, 0),
-            RenderLayer::FarShadowCasters => self.encode_casters(pass, 1),
+            RenderLayer::BuildingExtrusion if self.has_flat_frame => self.encode_world(pass),
+            RenderLayer::SceneModels if self.has_flat_frame => self.kits.encode_world(pass),
+            RenderLayer::AppLayers => {
+                if self.has_flat_frame {
+                    self.water.encode(pass);
+                }
+                self.overlays.encode_app_layers(pass);
+                if self.has_flat_frame {
+                    self.weather.encode(pass);
+                }
+            }
+            RenderLayer::Pins => self.overlays.encode_pins(pass),
+            RenderLayer::ShadowCasters if self.has_flat_frame => {
+                self.encode_casters(pass, 0);
+                self.kits.encode_casters(pass, 0);
+            }
+            RenderLayer::FarShadowCasters if self.has_flat_frame => {
+                self.encode_casters(pass, 1);
+                self.kits.encode_casters(pass, 1);
+            }
             _ => {}
         }
     }

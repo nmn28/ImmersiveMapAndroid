@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
 use ash::vk;
-use map_frame::buildings::hidden::{copy_indices, index_runs, working_layout};
+use map_frame::buildings::hidden::{copy_indices, index_runs_combined, working_layout};
 use tile_parse::buildings::packing::IndexRun;
 
 use super::building_tiles::BuildingTile;
@@ -175,6 +175,15 @@ impl ReplacedBuildings {
             self.by_map_tile_zoom.entry(*zoom).or_default().extend(ids);
         }
     }
+
+    /// Returns all unique raw 44-bit OSM IDs currently replaced by loaded model-archive tiles across all zooms.
+    pub fn all_model_archive_osm_ids(&self) -> Vec<u64> {
+        let mut all = BTreeSet::new();
+        for ids in self.by_map_tile_zoom.values() {
+            all.extend(ids.iter().map(|&id| id & PROTOMAPS_OSM_ID_MASK));
+        }
+        all.into_iter().collect()
+    }
 }
 
 fn is_tile_in_covered_set(covered: &BTreeSet<(i32, i32, i32)>, z: i32, x: i32, y: i32) -> bool {
@@ -235,8 +244,8 @@ struct Entry {
 pub struct HiddenBuildingIndexBuffers {
     /// The models drawn when one last was.
     models: Arc<BTreeSet<String>>,
-    /// Tiles covered by Endure procedural buildings whose plain extruded buildings are suppressed.
-    procedural_covered_tiles: BTreeSet<(i32, i32, i32)>,
+    /// Replaced building IDs (from model archives & app suppression) plus procedural covered tiles.
+    replaced: ReplacedBuildings,
     is_hiding: bool,
     /// Moves on when the hidden buildings change: an entry of an older generation is checked again before it answers.
     generation: u64,
@@ -246,33 +255,42 @@ pub struct HiddenBuildingIndexBuffers {
 
 impl HiddenBuildingIndexBuffers {
     /// Takes the models the frame draws, whose buildings it leaves out, plus
-    /// any procedural-building covered tiles, and lets go of the buffers of
-    /// the tiles that are gone. With no models the last ones are kept, and the
-    /// working buffers with them, for their return.
-    pub fn update(&mut self, models: &Arc<BTreeSet<String>>, procedural_covered_tiles: &BTreeSet<(i32, i32, i32)>) {
+    /// archive-replaced/app-suppressed OSM IDs and procedural-building covered tiles,
+    /// and lets go of the buffers of the tiles that are gone.
+    pub fn update(&mut self, models: &Arc<BTreeSet<String>>, replaced: &ReplacedBuildings) {
         self.entries.retain(|_, entry| entry.tile.strong_count() > 0);
-        self.procedural_covered_tiles.clone_from(procedural_covered_tiles);
-        self.is_hiding = !models.is_empty();
-        if self.is_hiding && !Arc::ptr_eq(models, &self.models) && **models != *self.models {
+        let has_replaced_ids = !replaced.by_map_tile_zoom.values().all(BTreeSet::is_empty) || !replaced.app_hidden_osm_ids.is_empty();
+        self.is_hiding = !models.is_empty() || has_replaced_ids;
+        let models_changed = !Arc::ptr_eq(models, &self.models) && **models != *self.models;
+        let ids_changed = self.replaced.by_map_tile_zoom != replaced.by_map_tile_zoom || self.replaced.app_hidden_osm_ids != replaced.app_hidden_osm_ids;
+        if models_changed {
             self.models = models.clone();
+        }
+        if ids_changed {
+            self.replaced.by_map_tile_zoom.clone_from(&replaced.by_map_tile_zoom);
+            self.replaced.app_hidden_osm_ids.clone_from(&replaced.app_hidden_osm_ids);
+        }
+        self.replaced.procedural_covered_tiles.clone_from(&replaced.procedural_covered_tiles);
+        if models_changed || ids_changed {
             self.generation += 1;
         }
     }
 
-    /// What a tile's buildings draw from, the ones of the last `update`'s models left out.
+    /// What a tile's buildings draw from, the ones of the last `update`'s models & replaced OSM IDs left out.
     pub fn indices(&mut self, device: &Arc<Device>, tile: &Arc<BuildingTile>) -> HiddenIndices {
-        if is_tile_in_covered_set(&self.procedural_covered_tiles, tile.tile.z, tile.tile.x, tile.tile.y) {
+        if is_tile_in_covered_set(&self.replaced.procedural_covered_tiles, tile.tile.z, tile.tile.x, tile.tile.y) {
             return HiddenIndices::Nothing;
         }
-        if !self.is_hiding || tile.model_ranges.is_empty() {
+        if !self.is_hiding || (tile.model_ranges.is_empty() && tile.feature_id_ranges.is_empty()) {
             return HiddenIndices::Whole;
         }
         if let Some(entry) = self.entries.get(&tile.id).filter(|entry| entry.generation == self.generation) {
             return entry.indices.clone();
         }
-        let runs = index_runs(&tile.model_ranges, tile.index_count, &self.models);
+        let hidden_ids = self.replaced.ids(tile.tile.z);
+        let runs = index_runs_combined(&tile.model_ranges, &tile.feature_id_ranges, tile.index_count, &self.models, &hidden_ids);
         if let Some(entry) = self.entries.get_mut(&tile.id).filter(|entry| entry.runs == runs) {
-            // Another set of models that takes the same buildings out of this tile: its working buffer stands.
+            // Another set of models/IDs that takes the same buildings out of this tile: its working buffer stands.
             entry.generation = self.generation;
             return entry.indices.clone();
         }

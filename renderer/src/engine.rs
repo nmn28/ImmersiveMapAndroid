@@ -67,9 +67,19 @@ use crate::shadows::{ShadowInput, ShadowWindows};
 use crate::settings::{CameraPadding, AttributionSettings, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings};
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
-use crate::endure::{EndureBuildingStats, EndureEnvironmentConfig, EndureKitBuildingPickSpan, EndurePickResult, EndureWorldSubsystem};
+use crate::endure::{
+    EndureBuildingStats, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats,
+    EndureInstanceInput, EndureKitBuildingPickSpan, EndureMvtRouteHit, EndureOverlayVolume,
+    EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D, EndureReliefFrame,
+    EndureVector2DHit, EndureWeatherConfig, EndureWorldSubsystem, KitTileRange, SurfaceProjection,
+};
 use crate::model_tiles::{LANDMARK_MINIMUM_ZOOM, ModelTileStats, ModelTilesSubsystem};
-use crate::scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit, SceneModelsSubsystem};
+use crate::scene_models::{
+    DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit,
+    SceneModelLocalBounds, SceneModelsSubsystem, SkinnedSceneModelsSubsystem,
+};
+use map_frame::cluster::{ClusterInputPoint, ClusterOutput};
+use map_style_file::{EndureStylePreset, endure_style_bytes};
 use crate::screen::{ProjectionBasis, ScreenProjection};
 use crate::coverage_grid::CoverageGridSubsystem;
 use crate::layers::{Layer, LayerHit, LayersSubsystem};
@@ -396,6 +406,8 @@ pub struct MapEngine {
     pin_settings: (crate::settings::PinSettings, [f64; 2]),
     /// The app's 3D models, made when the map first has one, and what reads their files.
     scene_models: Option<SceneModelsSubsystem>,
+    /// Numeric-ID skinned/rigid GLB scene models (avatars, markers).
+    skinned_models: Option<SkinnedSceneModelsSubsystem>,
     model_files: Arc<dyn ModelFiles>,
     /// The model archive's tiles, made by the first frame that draws from
     /// the archive's zoom, the settings they are drawn by, and where they
@@ -404,9 +416,14 @@ pub struct MapEngine {
     model_archive: crate::settings::ModelArchiveSettings,
     landmark_archive_url: Option<String>,
     model_cache: (Option<std::path::PathBuf>, bool),
-    /// Endure Run 1 subsystem (procedural buildings, relief grounding, picking).
+    /// Endure world subsystem (procedural buildings, kits, props, water, weather, overlays, picking).
     endure: Option<EndureWorldSubsystem>,
     endure_env: EndureEnvironmentConfig,
+    /// Retained tile maker, text layout, host tile settings, and base MapSettings for runtime source switching.
+    tile_maker: TileMaker,
+    tile_text_layout: Option<Arc<text_layout::TextLayout>>,
+    tile_host_settings: TileSettings,
+    map_settings: MapSettings,
     /// The debug colour of ground no tile covers, `set_uncovered_color`.
     uncovered_color: Option<[f64; 4]>,
     starfield: StarfieldSubsystem,
@@ -628,7 +645,8 @@ impl MapEngine {
         let label_atlases = tiles.label_images.as_ref().and_then(|images| LabelAtlases::new(&device, images, system_glyphs.as_ref()).map_err(|why| log::warn!("no labels: {why}")).ok());
         let text = label_atlases.as_ref().map(|_| system_glyphs.as_ref().map_or_else(text_layout::bundled, SystemGlyphAtlas::layout));
         let layouts = FlatTilesLayouts::new(&device)?;
-        let loader = tiles.loader(settings, text, layouts.maker(&device));
+        let tile_maker = layouts.maker(&device);
+        let loader = tiles.loader(settings, text.clone(), tile_maker.clone());
         let scene = settings.scene.clone();
         let sources = SharedLabelSources::default();
         let roofs = crate::tiles::buildings::SharedRoofs::default();
@@ -687,6 +705,7 @@ impl MapEngine {
             pin_images: None,
             pin_settings: pin_settings(settings),
             scene_models: None,
+            skinned_models: None,
             model_files: Arc::new(DiskFiles),
             model_tiles: None,
             model_archive: settings.model_archive.clone(),
@@ -694,6 +713,10 @@ impl MapEngine {
             model_cache: (tiles.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch),
             endure: None,
             endure_env: EndureEnvironmentConfig::default(),
+            tile_maker,
+            tile_text_layout: text,
+            tile_host_settings: tiles.clone(),
+            map_settings: settings.clone(),
             uncovered_color: None,
             starfield,
             horizon,
@@ -915,6 +938,7 @@ impl MapEngine {
         if let Some(tiles) = &mut self.model_tiles {
             tiles.set_settings(&self.model_archive, self.scene.extrusion.rise_seconds);
         }
+        self.map_settings = settings.clone();
     }
 
     /// Attaches the grid of tiles the app's user picks on, or takes it
@@ -1221,7 +1245,7 @@ impl MapEngine {
         }
     }
 
-    /// Lazily creates the Endure Run 1 Vulkan subsystem.
+    /// Lazily creates the Endure world Vulkan subsystem.
     fn ensure_endure(&mut self) -> Result<&mut EndureWorldSubsystem, EngineError> {
         if self.endure.is_none() {
             let casters = self.flat_tiles.share_casters();
@@ -1229,8 +1253,25 @@ impl MapEngine {
             let mut made = EndureWorldSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), casters, replaced)?;
             made.set_environment(self.endure_env);
             self.endure = Some(made);
+            self.sync_endure_post();
         }
         Ok(self.endure.as_mut().expect("initialized above"))
+    }
+
+    fn sync_endure_post(&mut self) {
+        let active = self.endure.is_some() && (self.endure_env.bloom_strength > 0.001 || self.endure_env.ssao_strength > 0.001);
+        if let Err(err) = self.output.set_endure_post(active) {
+            log::error!("endure post-processing toggle failed: {err}");
+        }
+    }
+
+    fn ensure_skinned_models(&mut self) -> Result<&mut SkinnedSceneModelsSubsystem, EngineError> {
+        if self.skinned_models.is_none() {
+            let casters = self.flat_tiles.share_casters();
+            let made = SkinnedSceneModelsSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.standing_bindings(), casters)?;
+            self.skinned_models = Some(made);
+        }
+        Ok(self.skinned_models.as_mut().expect("initialized above"))
     }
 
     /// Sets or clears the primary model-tile archive URL (PMTiles path/URL or addressed `{z}/{x}/{y}.tile` template).
@@ -1281,6 +1322,7 @@ impl MapEngine {
         if let Some(endure) = &mut self.endure {
             endure.set_environment(config);
         }
+        self.sync_endure_post();
     }
 
     /// Uploads procedural building palette v4 (sRGB Nearest) and facade atlas v2 (sRGB linear-mipmapped).
@@ -1339,10 +1381,8 @@ impl MapEngine {
         self.upsert_procedural_building_tile_with_spans(key, tile_lat, tile_lng, vertices, opaque_indices, contact_indices, &[], Vec::new(), byte_budget_bytes);
     }
 
-    pub fn remove_procedural_building_tile(&mut self, key: &str) {
-        if let Some(endure) = &mut self.endure {
-            endure.remove_procedural_building_tile(key);
-        }
+    pub fn remove_procedural_building_tile(&mut self, key: &str) -> bool {
+        self.endure.as_mut().is_some_and(|e| e.remove_procedural_building_tile(key))
     }
 
     /// Registers per-building kit pick spans for Run 1 nearest-hit picking.
@@ -1388,6 +1428,583 @@ impl MapEngine {
     /// Snapshot of currently active archive model footprints (for tree & prop suppression proofs).
     pub fn active_model_footprints(&self) -> Vec<crate::tiles::hidden_buildings::ArchiveModelFootprint> {
         self.flat_tiles.replaced_buildings().lock().expect("the replaced buildings").model_footprints.clone()
+    }
+
+    // ---- Run 2 Endure Kit Tiles & IMKT v1/v2 ----
+
+    pub fn set_kit_palette_rgba(&mut self, palette_id: String, rgba: &[u8], w: u32, h: u32) -> Result<(), EngineError> {
+        let endure = self.ensure_endure()?;
+        endure.set_kit_palette_rgba(palette_id, rgba, w, h)?;
+        Ok(())
+    }
+
+    pub fn register_kit_module(&mut self, module_key: String, palette_id: String, vertices: &[f32], std_indices: &[u32], night_indices: &[u32]) -> Result<(), String> {
+        let endure = self.ensure_endure().map_err(|e| e.to_string())?;
+        endure.register_kit_module(module_key, palette_id, vertices, std_indices, night_indices)
+    }
+
+    pub fn has_kit_module(&self, module_key: &str) -> bool {
+        self.endure.as_ref().is_some_and(|e| e.has_kit_module(module_key))
+    }
+
+    pub fn load_kit_pack_immkit(&mut self, pack_id: String, bytes: Vec<u8>) -> Result<usize, String> {
+        let endure = self.ensure_endure().map_err(|e| e.to_string())?;
+        endure.load_kit_pack_immkit(pack_id, bytes)
+    }
+
+    pub fn has_kit_pack_immkit(&self, pack_id: &str) -> bool {
+        self.endure.as_ref().is_some_and(|e| e.has_kit_pack_immkit(pack_id))
+    }
+
+    pub fn register_kit_module_from_immkit(&mut self, pack_id: &str, module_id: &str, module_key: String, palette_id: String) -> Result<(), String> {
+        let endure = self.ensure_endure().map_err(|e| e.to_string())?;
+        endure.register_kit_module_from_immkit(pack_id, module_id, module_key, palette_id)
+    }
+
+    pub fn unload_kit_pack_immkit(&mut self, pack_id: &str) -> bool {
+        self.endure.as_mut().is_some_and(|e| e.unload_kit_pack_immkit(pack_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_kit_module_immkit_v2_chunk(
+        &mut self,
+        module_key: String,
+        palette_id: String,
+        vertex_count: u32,
+        std_index_count: u32,
+        night_index_count: u32,
+        codec: u32,
+        chunk_bytes: &[u8],
+    ) -> Result<(), String> {
+        let endure = self.ensure_endure().map_err(|e| e.to_string())?;
+        endure.register_kit_module_immkit_v2_chunk(module_key, palette_id, vertex_count, std_index_count, night_index_count, codec, chunk_bytes)
+    }
+
+    pub fn set_kit_mesh_budget_bytes(&mut self, budget_bytes: u64) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_kit_mesh_budget_bytes(budget_bytes);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_kit_tile_instances(
+        &mut self,
+        tile_key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        instances: &[f32],
+        ranges: Vec<KitTileRange>,
+        building_spans: Vec<EndureKitBuildingPickSpan>,
+    ) -> Result<(), String> {
+        let endure = self.ensure_endure().map_err(|e| e.to_string())?;
+        endure.upsert_kit_tile_instances(tile_key, tile_lat, tile_lng, instances, ranges, building_spans)
+    }
+
+    pub fn remove_kit_tile_instances(&mut self, tile_key: &str) -> bool {
+        self.endure.as_mut().is_some_and(|e| e.remove_kit_tile_instances(tile_key))
+    }
+
+    pub fn clear_kit_tile_instances(&mut self) {
+        if let Some(endure) = &mut self.endure {
+            endure.clear_kit_tile_instances();
+        }
+    }
+
+    pub fn kit_drawn_instances_last_frame(&self) -> u32 {
+        self.endure.as_ref().map_or(0, EndureWorldSubsystem::kit_drawn_instances_last_frame)
+    }
+
+    // ---- Run 2 Instanced Environmental Props ----
+
+    pub fn register_instanced_mesh(&mut self, asset_id: String, vertices: &[f32], indices: &[u32], texture_rgba: Option<(&[u8], u32, u32)>) -> Result<(), String> {
+        let endure = self.ensure_endure().map_err(|e| e.to_string())?;
+        endure.register_instanced_mesh(asset_id, vertices, indices, texture_rgba)
+    }
+
+    pub fn set_instanced_batch(&mut self, batch_key: String, asset_id: String, instances: Vec<EndureInstanceInput>) -> Result<(), String> {
+        let endure = self.ensure_endure().map_err(|e| e.to_string())?;
+        endure.set_instanced_batch(batch_key, asset_id, instances)
+    }
+
+    pub fn remove_instanced_batch(&mut self, batch_key: &str) -> bool {
+        self.endure.as_mut().is_some_and(|e| e.remove_instanced_batch(batch_key))
+    }
+
+    // ---- Run 2 Ground Water & Pool Coping ----
+
+    pub fn upsert_ground_water_tile(&mut self, key: String, tile_lat: f64, tile_lng: f64, vertices: &[f32], indices: &[u32]) -> Result<(), String> {
+        let endure = self.ensure_endure().map_err(|e| e.to_string())?;
+        endure.upsert_ground_water_tile(key, tile_lat, tile_lng, vertices, indices)
+    }
+
+    pub fn remove_ground_water_tile(&mut self, key: &str) -> bool {
+        self.endure.as_mut().is_some_and(|e| e.remove_ground_water_tile(key))
+    }
+
+    // ---- Run 2 Weather ----
+
+    pub fn set_weather_state(&mut self, config: EndureWeatherConfig) {
+        self.endure_env.cloud_cover = config.cloud_cover;
+        self.endure_env.rain_intensity = config.precip_intensity;
+        self.endure_env.lightning_flash = config.lightning_flash;
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_weather_state(config);
+        }
+    }
+
+    // ---- Run 2 3D & 2D Overlays (Routes, Volumes, Pins, Location, Vectors, Raster, MVT) ----
+
+    pub fn set_draped_routes(&mut self, routes: Vec<EndureDrapedRoute>) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_draped_routes(routes);
+        }
+    }
+
+    pub fn set_overlay_volumes(&mut self, volumes: Vec<EndureOverlayVolume>) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_overlay_volumes(volumes);
+        }
+    }
+
+    pub fn set_pins_2d(&mut self, pins: Vec<EndurePin2D>) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_pins_2d(pins);
+        }
+    }
+
+    pub fn cluster_points_2d(&self, points: &[ClusterInputPoint], zoom: f64, radius_px: f64, max_zoom: f64) -> Vec<ClusterOutput> {
+        crate::endure::cluster_points_2d(points, zoom, radius_px, max_zoom)
+    }
+
+    pub fn pick_pin_2d(&self, screen_x: f32, screen_y: f32) -> Option<EndurePin2D> {
+        self.endure.as_ref()?.pick_pin_2d(screen_x, screen_y)
+    }
+
+    pub fn set_user_location(&mut self, lng: f64, lat: f64, accuracy_m: f32, heading_deg: Option<f32>, visible: bool) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_user_location(lng, lat, accuracy_m, heading_deg, visible);
+        }
+    }
+
+    pub fn set_geojson_polygons_2d(&mut self, layer_id: String, polygons: Vec<EndurePolygon2D>) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_geojson_polygons_2d(layer_id, polygons);
+        }
+    }
+
+    pub fn set_polylines_2d(&mut self, layer_id: String, polylines: Vec<EndurePolyline2D>) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_polylines_2d(layer_id, polylines);
+        }
+    }
+
+    pub fn set_circles_2d(&mut self, layer_id: String, circles: Vec<EndureCircle2D>) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_circles_2d(layer_id, circles);
+        }
+    }
+
+    pub fn remove_vector_layer_2d(&mut self, layer_id: &str) -> bool {
+        self.endure.as_mut().is_some_and(|e| e.remove_vector_layer_2d(layer_id))
+    }
+
+    pub fn pick_vector_layer_2d(&self, screen_x: f32, screen_y: f32, radius_px: f32) -> Option<EndureVector2DHit> {
+        self.endure.as_ref()?.pick_vector_layer_2d(screen_x, screen_y, radius_px)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_raster_overlay(&mut self, id: String, url_template: String, min_zoom: u8, max_zoom: u8, opacity: f32, fade_start_zoom: f32, fade_end_zoom: f32, visible: bool) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_raster_overlay(id, url_template, min_zoom, max_zoom, opacity, fade_start_zoom, fade_end_zoom, visible);
+        }
+    }
+
+    pub fn remove_raster_overlay(&mut self, id: &str) -> bool {
+        self.endure.as_mut().is_some_and(|e| e.remove_raster_overlay(id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_raster_overlay_tile_rgba(&mut self, overlay_id: &str, z: u8, x: u32, y: u32, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+        let endure = self.ensure_endure().map_err(|e| e.to_string())?;
+        endure.upsert_raster_overlay_tile_rgba(overlay_id, z, x, y, width, height, rgba)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_mvt_route_overlay(
+        &mut self,
+        id: String,
+        url_template: String,
+        source_layer: String,
+        min_zoom: u8,
+        max_zoom: u8,
+        visible: bool,
+        filter_activity_types: Vec<String>,
+        selected_route_ids: Vec<String>,
+    ) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_mvt_route_overlay(id, url_template, source_layer, min_zoom, max_zoom, visible, filter_activity_types, selected_route_ids);
+        }
+    }
+
+    pub fn refresh_mvt_route_overlay(&mut self, id: &str) -> bool {
+        self.endure.as_mut().is_some_and(|e| e.refresh_mvt_route_overlay(id))
+    }
+
+    pub fn remove_mvt_route_overlay(&mut self, id: &str) -> bool {
+        self.endure.as_mut().is_some_and(|e| e.remove_mvt_route_overlay(id))
+    }
+
+    pub fn upsert_mvt_route_tile_bytes(&mut self, overlay_id: &str, z: u8, x: u32, y: u32, pbf_bytes: &[u8]) -> Result<usize, String> {
+        let endure = self.ensure_endure().map_err(|e| e.to_string())?;
+        endure.upsert_mvt_route_tile_bytes(overlay_id, z, x, y, pbf_bytes)
+    }
+
+    pub fn pick_mvt_routes(&self, screen_x: f32, screen_y: f32, radius_px: f32) -> Vec<EndureMvtRouteHit> {
+        self.endure.as_ref().map_or_else(Vec::new, |e| e.pick_mvt_routes(screen_x, screen_y, radius_px))
+    }
+
+    // ---- Run 2 Skinned GLB Scene Models (Avatar) ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_scene_model_from_glb(
+        &mut self,
+        id: i32,
+        glb_bytes: &[u8],
+        lng: f64,
+        lat: f64,
+        elev_m: f32,
+        bearing_deg: f32,
+        pitch_deg: f32,
+        roll_deg: f32,
+        scale: f32,
+        visible: bool,
+    ) -> Result<(), String> {
+        let models = self.ensure_skinned_models().map_err(|e| e.to_string())?;
+        models.set_scene_model_from_glb(id, glb_bytes, lng, lat, elev_m, bearing_deg, pitch_deg, roll_deg, scale, visible)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_scene_model(
+        &mut self,
+        id: i32,
+        lng: f64,
+        lat: f64,
+        elev_m: f32,
+        bearing_deg: f32,
+        pitch_deg: f32,
+        roll_deg: f32,
+        scale: f32,
+        visible: bool,
+        joint_matrices: Option<&[f32]>,
+    ) -> bool {
+        self.skinned_models
+            .as_mut()
+            .is_some_and(|m| m.update_scene_model(id, lng, lat, elev_m, bearing_deg, pitch_deg, roll_deg, scale, visible, joint_matrices))
+    }
+
+    pub fn set_scene_model_visible(&mut self, id: i32, visible: bool) -> bool {
+        self.skinned_models.as_mut().is_some_and(|m| m.set_scene_model_visible(id, visible))
+    }
+
+    pub fn remove_scene_model(&mut self, id: i32) -> bool {
+        self.skinned_models.as_mut().is_some_and(|m| m.remove_scene_model(id))
+    }
+
+    pub fn scene_model_local_bounds(&self, id: i32) -> Option<SceneModelLocalBounds> {
+        self.skinned_models.as_ref()?.scene_model_local_bounds(id)
+    }
+
+    // ---- Run 2 Camera, Projection, Source & Telemetry Helpers ----
+
+    fn current_surface_projection(&self) -> Option<SurfaceProjection> {
+        let state = self.camera.camera_state();
+        let pres = map_camera::Presentation::resolve(&state, &self.settings.presentation, None);
+        let camera = map_camera::CameraFrame::resolve_off_center(
+            &state,
+            pres.transition,
+            f64::from(self.width.max(1)),
+            f64::from(self.height.max(1)),
+            self.center_offset_ndc(),
+        )?;
+        let (is_active, datum_metres, rise_per_metre) = self
+            .flat_tiles
+            .ground_heights()
+            .and_then(|g| g.lock().ok().map(|guard| guard.frame_params()))
+            .unwrap_or((false, 0.0, 0.0));
+        let relief = EndureReliefFrame { is_active, datum_metres, rise_per_metre };
+        Some(SurfaceProjection::from_frame(pres, &camera, self.width, self.height, self.pixels_per_point, relief))
+    }
+
+    /// Projects geographic `(lng, lat)` at ground level to screen device pixels `[screen_x, screen_y]`.
+    pub fn project_coordinate(&self, lng: f64, lat: f64) -> Option<[f32; 2]> {
+        self.project_coordinate_at_altitude(lng, lat, 0.0)
+    }
+
+    /// Projects geographic `(lng, lat)` at `altitude_m` metres above local ground to device pixels `[screen_x, screen_y]`.
+    pub fn project_coordinate_at_altitude(&self, lng: f64, lat: f64, altitude_m: f64) -> Option<[f32; 2]> {
+        let proj = self.current_surface_projection()?;
+        let ground_m = if proj.relief.is_active { self.flat_tiles.elevation(lng, lat) } else { None };
+        proj.project_coordinate_above_ground(lng, lat, ground_m, altitude_m)
+    }
+
+    /// Unprojects device screen pixels `(screen_x, screen_y)` back to geographic `[lng, lat]` degrees.
+    pub fn unproject_point(&self, screen_x: f32, screen_y: f32) -> Option<[f64; 2]> {
+        self.current_surface_projection()?.unproject_point(screen_x, screen_y)
+    }
+
+    /// Snapshot of the current camera state (alias matching Core/Swift host API).
+    pub fn camera_state_snapshot(&self) -> CameraSnapshot {
+        self.camera_snapshot()
+    }
+
+    /// Smoothly flies (or snaps when `duration_sec <= 0`) to frame the geographic bounding box
+    /// within the padded viewport, capped at `max_zoom`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_bounds(
+        &mut self,
+        south_lat: f64,
+        west_lng: f64,
+        north_lat: f64,
+        east_lng: f64,
+        pad_top: f32,
+        pad_left: f32,
+        pad_bottom: f32,
+        pad_right: f32,
+        max_zoom: f64,
+        duration_sec: f64,
+    ) {
+        let limit_deg = map_geo::projection::max_mercator_latitude().to_degrees();
+        let s_lat = south_lat.min(north_lat).clamp(-limit_deg, limit_deg);
+        let n_lat = north_lat.max(south_lat).clamp(-limit_deg, limit_deg);
+        let sw = map_geo::projection::world_mercator(s_lat.to_radians(), west_lng.to_radians());
+        let ne = map_geo::projection::world_mercator(n_lat.to_radians(), east_lng.to_radians());
+        let dx = if west_lng <= east_lng {
+            (ne[0] - sw[0]).abs()
+        } else {
+            ((east_lng + 360.0 - west_lng) / 360.0).clamp(0.0, 1.0)
+        };
+        let dy = (sw[1] - ne[1]).abs();
+        let center_x = map_geo::projection::wrap_normalized_world_x(sw[0] + dx * 0.5);
+        let center_y = ((sw[1] + ne[1]) * 0.5).clamp(0.0, 1.0);
+
+        let draw_w = f64::from(self.width.max(1));
+        let draw_h = f64::from(self.height.max(1));
+        let ppp = self.pixels_per_point.max(0.1);
+        let pad_l = f64::from(pad_left.max(0.0)) * ppp;
+        let pad_r = f64::from(pad_right.max(0.0)) * ppp;
+        let pad_t = f64::from(pad_top.max(0.0)) * ppp;
+        let pad_b = f64::from(pad_bottom.max(0.0)) * ppp;
+        let usable_w_frac = ((draw_w - pad_l - pad_r) / draw_w).clamp(0.05, 1.0);
+        let usable_h_frac = ((draw_h - pad_t - pad_b) / draw_h).clamp(0.05, 1.0);
+        let aspect = draw_w / draw_h;
+
+        let min_z = self.camera_settings.minimum_zoom;
+        let max_z = max_zoom.clamp(min_z, self.camera_settings.maximum_zoom);
+        let target_zoom = if dx < 1e-12 && dy < 1e-12 {
+            max_z
+        } else {
+            let half_tan = (RenderCamera::VERTICAL_FOV_RADIANS * 0.5).tan();
+            let mut lo = min_z;
+            let mut hi = max_z;
+            for _ in 0..24 {
+                let mid = 0.5 * (lo + hi);
+                let probe = CameraState::new([center_x, center_y], mid, 0.0, 0.0);
+                let pres = map_camera::Presentation::resolve(&probe, &self.settings.presentation, None);
+                let (eye, _) = RenderCamera::pose(&probe, pres.transition);
+                let dist = (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt().max(1e-6);
+                let vis_h = 2.0 * dist * half_tan;
+                let vis_w = vis_h * aspect;
+                let map_size = pres.flat.render_map_size;
+                if dx * map_size <= vis_w * usable_w_frac && dy * map_size <= vis_h * usable_h_frac {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+
+        let probe = CameraState::new([center_x, center_y], target_zoom, 0.0, 0.0);
+        let pres = map_camera::Presentation::resolve(&probe, &self.settings.presentation, None);
+        let (eye, _) = RenderCamera::pose(&probe, pres.transition);
+        let dist = (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt().max(1e-6);
+        let vis_h = 2.0 * dist * (RenderCamera::VERTICAL_FOV_RADIANS * 0.5).tan();
+        let vis_w = vis_h * aspect;
+        let map_size = pres.flat.render_map_size.max(1e-12);
+        let offset_x_norm = ((pad_r - pad_l) * 0.5 / draw_w) * (vis_w / map_size);
+        let offset_y_norm = ((pad_b - pad_t) * 0.5 / draw_h) * (vis_h / map_size);
+        let final_x = map_geo::projection::wrap_normalized_world_x(center_x + offset_x_norm);
+        let final_y = (center_y + offset_y_norm).clamp(0.0, 1.0);
+        let final_lat = map_geo::projection::latitude_from_normalized_world_y(final_y).to_degrees();
+        let final_lon = map_geo::projection::longitude_from_normalized_world_x(final_x).to_degrees();
+
+        if duration_sec <= 0.0 {
+            let _ = self.set_camera_position(final_lat, final_lon, target_zoom, 0.0, 0.0);
+        } else {
+            let now = self.time_seconds();
+            let _ = self.fly_to(final_lat, final_lon, target_zoom, 0.0, 0.0, duration_sec, None, FlightAltitude::Direct, now);
+        }
+    }
+
+    /// Overrides the vector tile URL template (`{z}`, `{x}`, `{y}`) and maximum zoom at runtime.
+    pub fn set_tile_addresses(&mut self, template: impl Into<String>, max_zoom: u8) {
+        let loc = TileArchiveLocation::Addresses { template: template.into(), max_zoom };
+        self.map_settings.tile_source = loc.clone();
+        self.tile_source.0 = loc;
+        self.map_settings.style = self.style.clone();
+        self.map_settings.labels = self.label_settings.clone();
+        let loader = self.tile_host_settings.loader(&self.map_settings, self.tile_text_layout.clone(), self.tile_maker.clone());
+        self.flat_tiles.set_loader(loader);
+        self.settings.maximum_zoom_level = i32::from(max_zoom);
+    }
+
+    /// Configures and enables a Terrarium terrain tile source (`{z}`, `{x}`, `{y}`) for 3D ground relief.
+    pub fn set_terrain_source(&mut self, template: impl Into<String>, max_zoom: u8) {
+        self.map_settings.ground_relief.is_enabled = true;
+        self.map_settings.ground_relief.source.tile_url_template = template.into();
+        self.map_settings.ground_relief.source.encoding = crate::relief::settings::GroundReliefEncoding::Terrarium;
+        self.map_settings.ground_relief.displacement_maximum_zoom = i32::from(max_zoom);
+        self.map_settings.ground_relief.camera_terrain_zoom = self.map_settings.ground_relief.camera_terrain_zoom.min(i32::from(max_zoom));
+        self.map_settings.ground_relief.collapse_zoom = f64::INFINITY;
+        if let Err(error) = self.flat_tiles.set_ground_relief(self.output.pass(), &self.map_settings) {
+            log::error!("set_terrain_source failed: {error}");
+        }
+    }
+
+    /// Enables or disables 3D ground relief rendering.
+    pub fn set_ground_relief_enabled(&mut self, enabled: bool) {
+        self.map_settings.ground_relief.is_enabled = enabled;
+        if let Err(error) = self.flat_tiles.set_ground_relief(self.output.pass(), &self.map_settings) {
+            log::error!("set_ground_relief_enabled failed: {error}");
+        }
+    }
+
+    /// Bilinearly samples terrain elevation in metres at `(lng, lat)` from resident ground relief tiles.
+    pub fn elevation(&self, lng: f64, lat: f64) -> Option<f64> {
+        self.flat_tiles.elevation(lng, lat)
+    }
+
+    /// Monotonically incremented whenever any new ground relief tile finishes loading or welds.
+    pub fn relief_revision(&self) -> u64 {
+        self.flat_tiles.relief_revision()
+    }
+
+    /// Enables or disables directional shadow mapping.
+    pub fn set_shadows_enabled(&mut self, enabled: bool) {
+        self.scene.shadows.is_enabled = enabled;
+    }
+
+    /// Whether directional shadow mapping is enabled.
+    pub fn shadows_enabled(&self) -> bool {
+        self.scene.shadows.is_enabled
+    }
+
+    /// Enables or disables automatic low-zoom 3D globe presentation.
+    pub fn set_globe_enabled(&mut self, enabled: bool) {
+        self.settings.presentation.is_globe_enabled = enabled;
+        self.horizon.set_presentation(self.settings.presentation);
+    }
+
+    /// Hot-swaps the active map style, scene colors, and labels to a built-in Endure `.imstyle` preset.
+    pub fn set_endure_style_preset(&mut self, preset: EndureStylePreset) {
+        let bytes = endure_style_bytes(preset);
+        let settings = MapSettings::from_style_file(&bytes, "en").expect("built-in EndureStylePreset is always valid");
+        self.set_map_style(settings.style);
+        self.set_scene_settings(settings.scene);
+        self.set_label_settings(settings.labels);
+        if let Some(labels) = &mut self.screen_labels {
+            labels.set_base_settings(settings.label_base);
+        }
+    }
+
+    /// Total resident GPU memory bytes across all Endure subsystems.
+    pub fn endure_gpu_bytes(&self) -> u64 {
+        self.endure.as_ref().map_or(0, EndureWorldSubsystem::gpu_bytes)
+    }
+
+    /// Resident GPU memory bytes for procedural buildings + textures + ground water.
+    pub fn building_and_water_gpu_bytes(&self) -> u64 {
+        self.endure.as_ref().map_or(0, EndureWorldSubsystem::building_and_water_gpu_bytes)
+    }
+
+    /// Structured per-category GPU telemetry serialized as camelCase JSON.
+    pub fn endure_gpu_stats_json(&self) -> String {
+        let basemap_tiles = self.flat_tiles.stats().resident as u32;
+        let stats = self
+            .endure
+            .as_ref()
+            .map_or_else(
+                || EndureGpuStats { tile_count: basemap_tiles, frame_count: self.frame_number, ..EndureGpuStats::default() },
+                |e| e.gpu_stats(basemap_tiles, self.frame_number),
+            );
+        serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Number of archive/landmark model tiles drawn in the last frame.
+    pub fn model_tile_drawn_count(&self) -> u32 {
+        self.model_tiles.as_ref().map_or(0, |t| t.stats().drawn as u32)
+    }
+
+    /// Number of instanced environmental props drawn in the last frame.
+    pub fn endure_drawn_instanced_prop_count(&self) -> u32 {
+        self.endure.as_ref().map_or(0, EndureWorldSubsystem::drawn_prop_count)
+    }
+
+    /// Returns `true` when ambient animated effects (water, weather, wind sway, routes, location pulse) are active.
+    pub fn has_ambient_animation(&self) -> bool {
+        self.endure.as_ref().is_some_and(EndureWorldSubsystem::has_ambient_animation)
+    }
+
+    /// Returns `true` when ambient animation or camera/label/building fades require continuous redraws.
+    pub fn needs_continuous_redraw(&self) -> bool {
+        self.has_ambient_animation() || self.is_fading() || self.is_flying() || self.is_following_path()
+    }
+
+    /// All unique OSM building IDs currently replaced by loaded model-archive tiles.
+    pub fn model_archive_replaced_osm_ids(&self) -> Vec<u64> {
+        self.flat_tiles.replaced_buildings().lock().expect("the replaced buildings").all_model_archive_osm_ids()
+    }
+
+    /// Explicitly marks tiles `(z, x, y)` as procedurally covered to hide plain extruded basemap buildings.
+    pub fn set_procedural_covered_tiles(&mut self, tiles: Vec<(i32, i32, i32)>) {
+        if let Ok(endure) = self.ensure_endure() {
+            endure.set_procedural_covered_tiles(tiles);
+        }
+    }
+
+    /// Sets the highlighted procedural building seed (`0.0` clears highlight).
+    pub fn set_highlighted_building_seed(&mut self, seed: f32) {
+        self.endure_env.highlight_seed = seed;
+        if let Some(endure) = &mut self.endure {
+            endure.set_highlighted_building_seed(seed);
+        }
+    }
+
+    /// Currently highlighted procedural building seed (`0.0` = none).
+    pub fn highlighted_building_seed(&self) -> f32 {
+        self.endure_env.highlight_seed
+    }
+
+    /// Total GPU frames rendered on this engine instance.
+    pub fn frame_count(&self) -> u64 {
+        self.frame_number
+    }
+
+    /// Returns the active GPU backend identifier (`"vulkan"`).
+    pub fn backend_name(&self) -> &'static str {
+        "vulkan"
+    }
+
+    /// Returns `true` when a live surface or offscreen target is attached (not parked via `leave_window`).
+    pub fn is_surface_attached(&self) -> bool {
+        !self.output.is_parked()
+    }
+
+    /// Releases all dynamic Endure GPU resources (buildings, kits, props, water, weather, overlays).
+    pub fn clear_endure_resources(&mut self) {
+        if let Some(endure) = &mut self.endure {
+            endure.clear();
+        }
     }
 
     /// The pin the last frame drew at a point, in points from the top left as the gestures are: what a tap there finds.
@@ -1528,6 +2145,7 @@ impl MapEngine {
             || self.scene_models.as_ref().is_some_and(SceneModelsSubsystem::is_loading)
             || self.model_tiles.as_ref().is_some_and(ModelTilesSubsystem::is_loading)
             || self.app_layers.as_ref().is_some_and(LayersSubsystem::is_loading)
+            || self.endure.as_ref().is_some_and(EndureWorldSubsystem::is_loading)
     }
 
     /// How many tiles the map asked for that are not in yet.
@@ -2262,9 +2880,13 @@ impl MapEngine {
         if let Some(models) = &mut self.scene_models {
             subsystems.push(models);
         }
+        if let Some(skinned) = &mut self.skinned_models {
+            subsystems.push(skinned);
+        }
         if let Some(tiles) = &mut self.model_tiles {
             subsystems.push(tiles);
         }
+        let has_endure = self.endure.is_some();
         if let Some(endure) = &mut self.endure {
             subsystems.push(endure);
         }
@@ -2293,11 +2915,15 @@ impl MapEngine {
         if self.show_coverage_grid {
             subsystems.push(&mut self.coverage_grid);
         }
+        if has_endure {
+            self.output.set_endure_post_params(self.endure_env, time_seconds as f32);
+        }
         let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &self.shadow_targets, &context, &mut subsystems)?;
         stats.tile_stats = self.flat_tiles.stats();
         self.projection = Some(ScreenProjection::new(&context));
         stats.pins_shown = self.pins.as_ref().map_or(0, |pins| pins.drawn_count() as usize);
-        stats.scene_models_shown = self.scene_models.as_ref().map_or(0, SceneModelsSubsystem::drawn_count);
+        stats.scene_models_shown = self.scene_models.as_ref().map_or(0, SceneModelsSubsystem::drawn_count)
+            + self.skinned_models.as_ref().map_or(0, SkinnedSceneModelsSubsystem::drawn_count);
         stats.model_tiles = self.model_tiles.as_ref().map_or_else(ModelTileStats::default, ModelTilesSubsystem::stats);
         (stats.grid_tiles, stats.grid_glyphs) = self.tile_grid.as_ref().map_or((0, 0), |grid| (grid.drawn_tiles(), grid.drawn_glyphs()));
         if let Some(layers) = self.app_layers.as_ref().filter(|layers| layers.has_layers()) {

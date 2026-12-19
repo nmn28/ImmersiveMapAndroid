@@ -151,7 +151,7 @@ data class EndurePickResult(
 
 internal fun FfiEndurePickResult.toPublic(): EndurePickResult = EndurePickResult(
     kind = when (kind) {
-        FfiEndurePickKind.PIN2D -> EndurePickKind.PIN_2D
+        FfiEndurePickKind.PIN2_D -> EndurePickKind.PIN_2D
         FfiEndurePickKind.ROUTE_MVT -> EndurePickKind.ROUTE_MVT
         FfiEndurePickKind.INSTANCED_PROP -> EndurePickKind.INSTANCED_PROP
         FfiEndurePickKind.PROCEDURAL_BUILDING -> EndurePickKind.PROCEDURAL_BUILDING
@@ -168,3 +168,24 @@ internal fun FfiEndurePickResult.toPublic(): EndurePickResult = EndurePickResult
     modelId = modelId,
     landmarkSlug = landmarkSlug,
 )
+
+/**
+ * Reads the header module count of an `.immkit` v1 binary pack when queuing a load before
+ * the native engine is created (full validation still runs in Rust on engine init).
+ */
+internal fun parseImmKitHeaderModuleCount(bytes: ByteArray): Int {
+    if (bytes.size < 24) return 0
+    if (bytes[0] != 0x49.toByte() || bytes[1] != 0x4D.toByte() ||
+        bytes[2] != 0x4B.toByte() || bytes[3] != 0x54.toByte()
+    ) return 0
+    val version = (bytes[4].toInt() and 0xFF) or
+        ((bytes[5].toInt() and 0xFF) shl 8) or
+        ((bytes[6].toInt() and 0xFF) shl 16) or
+        ((bytes[7].toInt() and 0xFF) shl 24)
+    if (version != 1) return 0
+    val count = (bytes[8].toInt() and 0xFF) or
+        ((bytes[9].toInt() and 0xFF) shl 8) or
+        ((bytes[10].toInt() and 0xFF) shl 16) or
+        ((bytes[11].toInt() and 0xFF) shl 24)
+    return if (count > 0) count else 0
+}

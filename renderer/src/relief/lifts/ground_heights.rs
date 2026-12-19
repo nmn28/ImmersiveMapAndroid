@@ -29,16 +29,16 @@ use crate::relief::{KeyMap, tile_key};
 pub type SharedGroundHeights = Arc<Mutex<GroundHeights>>;
 
 /// One terrain tile's heights, shared with the store's tile.
-#[derive(Debug)]
 struct TerrainHeights {
     id: u64,
     revision: u64,
     size: usize,
     halves: Arc<Vec<u16>>,
+    texture: Option<crate::vulkan::Image>,
 }
 
 /// The ground relief of the last frame the flat tiles planned, as the CPU reads it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct GroundHeights {
     is_active: bool,
     datum_metres: f64,
@@ -66,7 +66,7 @@ pub struct GroundHeightsFrame {
 /// How far the drawn ground of one tile rises under its points: the
 /// terrain its placements rise by, where the tile lies in it, the datum and
 /// the rise.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct TileLift<'a> {
     terrain: &'a TerrainHeights,
     origin: [f64; 2],
@@ -95,6 +95,21 @@ impl TileLift<'_> {
         self.rise_per_metre
     }
 
+    /// The GPU `R16_SFLOAT` height texture of the backing terrain tile, when settled with GPU textures.
+    pub fn texture(&self) -> Option<&crate::vulkan::Image> {
+        self.terrain.texture.as_ref()
+    }
+
+    /// Unique identifier of the backing terrain tile.
+    pub fn terrain_id(&self) -> u64 {
+        self.terrain.id
+    }
+
+    /// Sub-rectangle `(origin_x, origin_y, scale)` locating this tile inside the backing terrain tile texture.
+    pub fn subrect(&self) -> [f32; 3] {
+        [self.origin[0] as f32, self.origin[1] as f32, self.scale as f32]
+    }
+
     /// What the metres read under the tile's points depend on: the terrain
     /// tile, its welds and where the tile lies in it.
     pub fn key(&self) -> [u64; 4] {
@@ -112,6 +127,18 @@ impl GroundHeights {
     /// when its version moved (`tiles` is asked only then). Off the
     /// terrain the tiles are let go.
     pub fn settle<'a>(&mut self, frame: GroundHeightsFrame, store_version: u64, tiles: impl FnOnce() -> Box<dyn Iterator<Item = (T, u64, u64, usize, Arc<Vec<u16>>)> + 'a>) {
+        self.settle_with_textures(frame, store_version, || Box::new(tiles().map(|(at, id, rev, size, halves)| (at, id, rev, size, halves, None))))
+    }
+
+    /// Like [`Self::settle`], also sharing each terrain tile's GPU `R16_SFLOAT` height texture
+    /// so Endure kit & water shaders can bind it directly without duplicating uploads.
+    #[allow(clippy::type_complexity)]
+    pub fn settle_with_textures<'a>(
+        &mut self,
+        frame: GroundHeightsFrame,
+        store_version: u64,
+        tiles: impl FnOnce() -> Box<dyn Iterator<Item = (T, u64, u64, usize, Arc<Vec<u16>>, Option<crate::vulkan::Image>)> + 'a>,
+    ) {
         self.is_active = frame.is_active;
         if !frame.is_active {
             self.release();
@@ -121,11 +148,41 @@ impl GroundHeights {
         self.rise_per_metre = frame.world_units_per_metre * frame.strength;
         if self.store_version != Some(store_version) {
             self.terrains.clear();
-            for (at, id, revision, size, halves) in tiles() {
-                self.terrains.insert(tile_key(at), TerrainHeights { id, revision, size, halves });
+            for (at, id, revision, size, halves, texture) in tiles() {
+                self.terrains.insert(tile_key(at), TerrainHeights { id, revision, size, halves, texture });
             }
             self.store_version = Some(store_version);
         }
+    }
+
+    /// Returns `(is_active, datum_metres, rise_per_metre)` for the current frame.
+    pub fn frame_params(&self) -> (bool, f64, f64) {
+        (self.is_active, self.datum_metres, self.rise_per_metre)
+    }
+
+    /// Bilinearly samples terrain elevation in metres at `(lng_deg, lat_deg)` from the finest
+    /// resident terrain tile covering that coordinate, or `None` if no terrain tile covers it.
+    pub fn elevation(&self, lng_deg: f64, lat_deg: f64) -> Option<f64> {
+        if self.terrains.is_empty() {
+            return None;
+        }
+        let limit = map_geo::projection::max_mercator_latitude();
+        let lat_rad = lat_deg.to_radians().clamp(-limit, limit);
+        let lon_rad = lng_deg.to_radians();
+        let [nx, ny] = map_geo::projection::world_mercator(lat_rad, lon_rad);
+        for z in (0..=16).rev() {
+            let n = f64::from(1u32 << z);
+            let fx = (nx * n).clamp(0.0, n - 1e-9);
+            let fy = (ny * n).clamp(0.0, n - 1e-9);
+            let tx = fx.floor() as i32;
+            let ty = fy.floor() as i32;
+            if let Some(terrain) = self.terrains.get(&tile_key(T { z, x: tx, y: ty })) {
+                let u = (fx - f64::from(tx)).clamp(0.0, 1.0);
+                let v = (fy - f64::from(ty)).clamp(0.0, 1.0);
+                return Some(metres_at_texture_uv(&terrain.halves, terrain.size, u, v));
+            }
+        }
+        None
     }
 
     /// The terrain each source's ground rises by this frame: the finest of its placements'.

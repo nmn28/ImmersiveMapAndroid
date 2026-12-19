@@ -43,7 +43,9 @@ pub mod yuv;
 
 pub use tiles::loader::LabelSettings;
 pub use labels::system_glyphs::{GlyphChoice, GlyphHost, SystemFonts};
-pub use engine::{EngineError, FrameStats, MapEngine, OVERVIEW_CREDIT, OverviewSettings, OverviewSource, TileArchiveLocation, TileSettings};
+pub use engine::{CameraSnapshot, EngineError, FrameStats, MapEngine, OVERVIEW_CREDIT, OverviewSettings, OverviewSource, TileArchiveLocation, TileSettings};
+pub use map_frame::cluster::{ClusterInputPoint, ClusterOutput};
+pub use map_style_file::{EndureStylePreset, endure_style_bytes};
 pub use map_style::support::{LabelFallbackPolicy, LabelLanguage};
 pub use globe::GlobeLightSettings;
 pub use relief::settings::{GroundReliefEncoding, GroundReliefSettings, ImmersiveMapTerrainSource, TerrainSurroundingsSettings};
@@ -51,7 +53,17 @@ pub use relief::lifts::{TerrainSurroundings, TerrainSurroundingsKind};
 pub use map_camera::flight::{FlightAltitude, FlightRoute};
 pub use labels::prepare::LabelBaseSettings;
 pub use settings::{AttributionPosition, AttributionSettings, AttributionSize, BuildingTilesSettings, GestureSettings, LabelGlyphs, MapSettings, ModelArchiveSettings, RenderLoopSettings, SettingsError, TileLoadingSettings};
-pub use scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit};
-pub use endure::{EndureBuildingStats, EndureEnvironmentConfig, EndureKitBuildingPickSpan, EndurePickKind, EndurePickResult, EndureWorldSubsystem};
+pub use scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit, SceneModelLocalBounds, SkinnedSceneModelsSubsystem};
+pub use endure::{
+    EndureBuildingStats, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats,
+    EndureInstanceInput, EndureKitBuildingPickSpan, EndureLightningBolt, EndureLightningSegment,
+    EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndureOverlayVolume, EndureOverlayVolumeKind,
+    EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D, EndurePost,
+    EndurePrecipSpecies, EndureRasterOverlayConfig, EndureUserLocation2D, EndureVector2DHit,
+    EndureVector2DKind, EndureWeatherConfig, EndureWorldSubsystem, ImmKitContents,
+    ImmKitModuleInput, ImmKitPack, ImmKitV2Directory, ImmKitV2Header, KitTileRange,
+    cluster_points_2d, decode_immkit_v2_chunk, parse_immkit_v2_directory_json,
+    parse_immkit_v2_header_json, parse_kit_tile_ranges_json, write_immkit, write_immkit_v2,
+};
 pub use model_tiles::ModelTileStats;
 pub use scene::{AtmosphereSettings, ExtrusionSettings, FogSettings, GroundFogSettings, SceneLightSettings, SceneSettings, SpaceSettings, StarfieldSettings, TreeSettings};

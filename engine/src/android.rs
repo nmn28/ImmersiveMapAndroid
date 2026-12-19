@@ -18,13 +18,23 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
-use map_renderer::endure::{EndureEnvironmentConfig, EndureKitBuildingPickSpan, EndurePickKind, EndurePickResult};
+use map_renderer::endure::{
+    EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig, EndureInstanceInput,
+    EndureKitBuildingPickSpan, EndureLightningBolt, EndureMvtRouteHit, EndureOverlayVolume,
+    EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D,
+    EndurePolyline2D, EndurePrecipSpecies, EndureVector2DHit, EndureVector2DKind,
+    EndureWeatherConfig,
+};
 use map_renderer::labels::atlases::LabelImages;
 use map_renderer::layers::{FlatShapes, GeoJsonError, Layer, LayerSourceData, LayerSourceError, LayerStyles};
 use map_renderer::pins::{Pin, PinImages};
 use map_renderer::settings::PinShape;
 use map_renderer::tiles::trees::{TreeAssets, TreeKind};
-use map_renderer::{FlightAltitude, FlightRoute, GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
+use map_renderer::{
+    ClusterInputPoint, ClusterOutput, EndureStylePreset, FlightAltitude, FlightRoute, GlyphChoice,
+    GlyphHost, GroundReliefEncoding, LabelLanguage, LabelSettings, MapEngine, MapSettings,
+    SystemFonts, TileArchiveLocation, TileSettings,
+};
 use ndk::native_window::NativeWindow;
 
 fn init_logging() {
@@ -52,7 +62,8 @@ pub extern "system" fn Java_io_github_artembobkin_immersivemap_NativeWindows_acq
     }
 }
 
-/// Why an engine could not be made, or a style file not taken.
+/// Why an engine could not be made, a style file not taken, a 3D model not
+/// loaded, or a procedural building tile buffer rejected.
 #[derive(Debug, uniffi::Error)]
 pub enum MapEngineError {
     /// The window, the GPU or the device refused: the reason says which.
@@ -60,6 +71,8 @@ pub enum MapEngineError {
     /// The bytes are not a style file the engine draws by: not one at all,
     /// damaged, of another layout, or not whole.
     StyleFile { reason: String },
+    /// A 3D scene model (GLB) could not be parsed or uploaded.
+    SceneModel { reason: String },
     /// A procedural building tile failed strict v2 14-float vertex validation.
     BuildingTile { reason: String },
 }
@@ -69,6 +82,7 @@ impl std::fmt::Display for MapEngineError {
         match self {
             Self::Creation { reason } => write!(f, "the engine could not be made: {reason}"),
             Self::StyleFile { reason } => write!(f, "the style file could not be read: {reason}"),
+            Self::SceneModel { reason } => write!(f, "the scene model could not be loaded: {reason}"),
             Self::BuildingTile { reason } => write!(f, "the procedural building tile was rejected: {reason}"),
         }
     }
@@ -673,6 +687,10 @@ struct Drawing {
     /// told from one that needs a new engine (`MapEngine::takes`).
     tiles: TileSettings,
     label_modifiers: LabelModifiers,
+    /// Runtime tile/terrain overrides preserved across `set_style_file`.
+    tile_addresses_override: Option<(String, u8)>,
+    terrain_source_override: Option<(String, u8)>,
+    ground_relief_enabled_override: Option<bool>,
     /// The window the engine draws to, none for one that draws a picture.
     _window: Option<NativeWindow>,
     /// The pictures a video's frames carry over the map: the app's annotations.
@@ -764,7 +782,15 @@ pub struct FramePicture {
     pub offset_y: f64,
 }
 
-/// Endure Run 1 environment uniform (lighting, night/dusk, snow/wetness, fog, highlightSeed).
+/// A slippy tile coordinate `(z, x, y)` for procedural building tile coverage suppression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTileCoord {
+    pub z: u8,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// Endure environment uniform (lighting, night/dusk, snow/wetness, fog, highlightSeed).
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiEndureEnvironment {
     #[uniffi(default = 0.45)]
@@ -953,6 +979,632 @@ impl From<EndurePickResult> for FfiEndurePickResult {
     }
 }
 
+/// One geographic placement of an instanced T1 kit module or T3 environment prop.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureInstance {
+    pub lng: f64,
+    pub lat: f64,
+    #[uniffi(default = 0.0)]
+    pub elev_m: f32,
+    #[uniffi(default = 0.0)]
+    pub yaw_rad: f32,
+    #[uniffi(default = 0.0)]
+    pub pitch_rad: f32,
+    #[uniffi(default = 0.0)]
+    pub roll_rad: f32,
+    #[uniffi(default = 1.0)]
+    pub scale_x: f32,
+    #[uniffi(default = 1.0)]
+    pub scale_y: f32,
+    #[uniffi(default = 1.0)]
+    pub scale_z: f32,
+    #[uniffi(default = 1.0)]
+    pub tint_r: f32,
+    #[uniffi(default = 1.0)]
+    pub tint_g: f32,
+    #[uniffi(default = 1.0)]
+    pub tint_b: f32,
+    #[uniffi(default = 0)]
+    pub flags: u32,
+    #[uniffi(default = 0)]
+    pub pick_id: u64,
+    #[uniffi(default = false)]
+    pub relative_to_ground: bool,
+    #[uniffi(default = false)]
+    pub clamp_sea_level: bool,
+}
+
+impl From<FfiEndureInstance> for EndureInstanceInput {
+    fn from(v: FfiEndureInstance) -> Self {
+        Self {
+            lng: v.lng,
+            lat: v.lat,
+            elev_m: v.elev_m,
+            yaw_rad: v.yaw_rad,
+            pitch_rad: v.pitch_rad,
+            roll_rad: v.roll_rad,
+            scale_xyz: [v.scale_x, v.scale_y, v.scale_z],
+            tint_rgb: [v.tint_r, v.tint_g, v.tint_b],
+            flags: v.flags,
+            pick_id: v.pick_id,
+            relative_to_ground: v.relative_to_ground,
+            clamp_sea_level: v.clamp_sea_level,
+        }
+    }
+}
+
+/// Active volumetric precipitation particle species.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiEndurePrecipSpecies {
+    None,
+    Rain,
+    Snow,
+    Hail,
+    Dust,
+}
+
+impl From<FfiEndurePrecipSpecies> for EndurePrecipSpecies {
+    fn from(v: FfiEndurePrecipSpecies) -> Self {
+        match v {
+            FfiEndurePrecipSpecies::None => Self::None,
+            FfiEndurePrecipSpecies::Rain => Self::Rain,
+            FfiEndurePrecipSpecies::Snow => Self::Snow,
+            FfiEndurePrecipSpecies::Hail => Self::Hail,
+            FfiEndurePrecipSpecies::Dust => Self::Dust,
+        }
+    }
+}
+
+/// One geographic segment of a branching lightning bolt.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiEndureLightningSegment {
+    pub start_lng: f64,
+    pub start_lat: f64,
+    pub start_elev_m: f64,
+    pub end_lng: f64,
+    pub end_lat: f64,
+    pub end_elev_m: f64,
+    pub intensity: f32,
+}
+
+/// One branching lightning bolt defined by geographic segments.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureLightningBolt {
+    pub segments: Vec<FfiEndureLightningSegment>,
+}
+
+impl From<FfiEndureLightningBolt> for EndureLightningBolt {
+    fn from(v: FfiEndureLightningBolt) -> Self {
+        Self {
+            segments: v
+                .segments
+                .into_iter()
+                .map(|s| ([s.start_lng, s.start_lat, s.start_elev_m], [s.end_lng, s.end_lat, s.end_elev_m], s.intensity))
+                .collect(),
+        }
+    }
+}
+
+/// Dynamic volumetric weather configuration.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureWeather {
+    pub precip_species: FfiEndurePrecipSpecies,
+    #[uniffi(default = 0.0)]
+    pub precip_intensity: f32,
+    #[uniffi(default = 3600)]
+    pub particle_count: u32,
+    #[uniffi(default = 0.0)]
+    pub cloud_cover: f32,
+    #[uniffi(default = 1800.0)]
+    pub cloud_altitude_m: f32,
+    #[uniffi(default = 0.0)]
+    pub lightning_flash: f32,
+    #[uniffi(default = [])]
+    pub lightning_bolts: Vec<FfiEndureLightningBolt>,
+}
+
+impl From<FfiEndureWeather> for EndureWeatherConfig {
+    fn from(v: FfiEndureWeather) -> Self {
+        Self {
+            precip_species: v.precip_species.into(),
+            precip_intensity: v.precip_intensity,
+            particle_count: v.particle_count,
+            cloud_cover: v.cloud_cover,
+            cloud_altitude_m: v.cloud_altitude_m,
+            lightning_flash: v.lightning_flash,
+            lightning_bolts: v.lightning_bolts.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Geographic 3D waypoint `[lng_deg, lat_deg, fallback_elev_m]`.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiEndureGeoPoint3 {
+    pub lng: f64,
+    pub lat: f64,
+    pub elev_m: f64,
+}
+
+/// Terrain-draped 3D route ribbon with glow and active playback progress.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureDrapedRoute {
+    pub id: String,
+    pub points: Vec<FfiEndureGeoPoint3>,
+    pub width_m: f32,
+    pub color_r: f32,
+    pub color_g: f32,
+    pub color_b: f32,
+    pub color_a: f32,
+    pub active_progress: f32,
+    pub elev_offset_m: f32,
+}
+
+impl From<FfiEndureDrapedRoute> for EndureDrapedRoute {
+    fn from(v: FfiEndureDrapedRoute) -> Self {
+        Self {
+            id: v.id,
+            points: v.points.into_iter().map(|p| [p.lng, p.lat, p.elev_m]).collect(),
+            width_m: v.width_m,
+            color_rgba: [v.color_r, v.color_g, v.color_b, v.color_a],
+            active_progress: v.active_progress,
+            elev_offset_m: v.elev_offset_m,
+        }
+    }
+}
+
+/// Geographic 2D coordinate `[lng_deg, lat_deg]`.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiEndureGeoPoint2 {
+    pub lng: f64,
+    pub lat: f64,
+}
+
+/// Kind of 3D atmospheric/hazard overlay volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiEndureOverlayVolumeKind {
+    WildfireHotspot,
+    FirePerimeter,
+    AqiColumn,
+    SmokePlume,
+}
+
+impl From<FfiEndureOverlayVolumeKind> for EndureOverlayVolumeKind {
+    fn from(v: FfiEndureOverlayVolumeKind) -> Self {
+        match v {
+            FfiEndureOverlayVolumeKind::WildfireHotspot => Self::WildfireHotspot,
+            FfiEndureOverlayVolumeKind::FirePerimeter => Self::FirePerimeter,
+            FfiEndureOverlayVolumeKind::AqiColumn => Self::AqiColumn,
+            FfiEndureOverlayVolumeKind::SmokePlume => Self::SmokePlume,
+        }
+    }
+}
+
+/// Extruded 3D column or perimeter polygon volume for hazard/environmental overlays.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureOverlayVolume {
+    pub id: String,
+    pub kind: FfiEndureOverlayVolumeKind,
+    pub ring_lng_lat: Vec<FfiEndureGeoPoint2>,
+    pub center_lng: f64,
+    pub center_lat: f64,
+    pub base_elev_m: f32,
+    pub height_m: f32,
+    pub radius_m: f32,
+    pub color_r: f32,
+    pub color_g: f32,
+    pub color_b: f32,
+    pub color_a: f32,
+}
+
+impl From<FfiEndureOverlayVolume> for EndureOverlayVolume {
+    fn from(v: FfiEndureOverlayVolume) -> Self {
+        Self {
+            id: v.id,
+            kind: v.kind.into(),
+            ring_lng_lat: v.ring_lng_lat.into_iter().map(|p| [p.lng, p.lat]).collect(),
+            center_lng_lat: [v.center_lng, v.center_lat],
+            base_elev_m: v.base_elev_m,
+            height_m: v.height_m,
+            radius_m: v.radius_m,
+            color_rgba: [v.color_r, v.color_g, v.color_b, v.color_a],
+        }
+    }
+}
+
+/// Geographic 2D coordinate `(lng, lat)` in degrees for 2D overlays and unprojection.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiGeoPoint2 {
+    pub lng: f64,
+    pub lat: f64,
+}
+
+/// Screen-space 2D coordinate `(x, y)` in device pixels.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiScreenPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Local scene-space AABB in glTF metres for a loaded scene model, plus its
+/// vertical `height_meters` (`max_y - min_y`) and `foot_offset_meters` (`max(0, -min_y)`).
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiSceneModelBounds {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub max_z: f32,
+    pub height_meters: f32,
+    pub foot_offset_meters: f32,
+}
+
+/// Snapshot of the current camera state: `(latitude, longitude)` in degrees, `zoom`,
+/// `bearing` (radians), and `pitch` (radians).
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiCameraSnapshot {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub zoom: f64,
+    pub bearing: f64,
+    pub pitch: f64,
+}
+
+/// One geographic point input to `ImmersiveMapEngine::cluster_points_2d`.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiClusterInputPoint {
+    pub id: u64,
+    pub lng: f64,
+    pub lat: f64,
+}
+
+impl From<FfiClusterInputPoint> for ClusterInputPoint {
+    fn from(v: FfiClusterInputPoint) -> Self {
+        Self { id: v.id, lng: v.lng, lat: v.lat }
+    }
+}
+
+/// One clustered or unclustered output point produced by `ImmersiveMapEngine::cluster_points_2d`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiClusterOutput {
+    pub id: u64,
+    pub lng: f64,
+    pub lat: f64,
+    pub count: u32,
+    pub is_cluster: bool,
+    pub expansion_zoom: f32,
+    pub first_member_id: u64,
+    pub member_indices: Vec<u32>,
+}
+
+impl From<ClusterOutput> for FfiClusterOutput {
+    fn from(v: ClusterOutput) -> Self {
+        Self {
+            id: v.id,
+            lng: v.lng,
+            lat: v.lat,
+            count: v.count,
+            is_cluster: v.is_cluster,
+            expansion_zoom: v.expansion_zoom,
+            first_member_id: v.first_member_id,
+            member_indices: v.member_indices,
+        }
+    }
+}
+
+/// One GPU-rendered 2D screen-space pin or cluster marker.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndurePin2D {
+    pub id: String,
+    pub lng: f64,
+    pub lat: f64,
+    #[uniffi(default = 0.18)]
+    pub color_r: f32,
+    #[uniffi(default = 0.48)]
+    pub color_g: f32,
+    #[uniffi(default = 0.96)]
+    pub color_b: f32,
+    #[uniffi(default = 1.0)]
+    pub color_a: f32,
+    #[uniffi(default = 1.0)]
+    pub stroke_r: f32,
+    #[uniffi(default = 1.0)]
+    pub stroke_g: f32,
+    #[uniffi(default = 1.0)]
+    pub stroke_b: f32,
+    #[uniffi(default = 1.0)]
+    pub stroke_a: f32,
+    #[uniffi(default = 10.0)]
+    pub radius_px: f32,
+    #[uniffi(default = 2.0)]
+    pub stroke_px: f32,
+    #[uniffi(default = false)]
+    pub is_cluster: bool,
+    #[uniffi(default = 1)]
+    pub count: u32,
+    #[uniffi(default = false)]
+    pub selected: bool,
+    #[uniffi(default = "")]
+    pub category: String,
+    #[uniffi(default = "")]
+    pub title: String,
+    #[uniffi(default = "")]
+    pub subtitle: String,
+    #[uniffi(default = 0)]
+    pub draw_priority: i32,
+}
+
+impl From<FfiEndurePin2D> for EndurePin2D {
+    fn from(v: FfiEndurePin2D) -> Self {
+        Self {
+            id: v.id,
+            lng: v.lng,
+            lat: v.lat,
+            color_rgba: [v.color_r, v.color_g, v.color_b, v.color_a],
+            stroke_rgba: [v.stroke_r, v.stroke_g, v.stroke_b, v.stroke_a],
+            radius_px: v.radius_px,
+            stroke_px: v.stroke_px,
+            is_cluster: v.is_cluster,
+            count: v.count,
+            selected: v.selected,
+            category: v.category,
+            title: v.title,
+            subtitle: v.subtitle,
+            draw_priority: v.draw_priority,
+        }
+    }
+}
+
+impl From<EndurePin2D> for FfiEndurePin2D {
+    fn from(v: EndurePin2D) -> Self {
+        Self {
+            id: v.id,
+            lng: v.lng,
+            lat: v.lat,
+            color_r: v.color_rgba[0],
+            color_g: v.color_rgba[1],
+            color_b: v.color_rgba[2],
+            color_a: v.color_rgba[3],
+            stroke_r: v.stroke_rgba[0],
+            stroke_g: v.stroke_rgba[1],
+            stroke_b: v.stroke_rgba[2],
+            stroke_a: v.stroke_rgba[3],
+            radius_px: v.radius_px,
+            stroke_px: v.stroke_px,
+            is_cluster: v.is_cluster,
+            count: v.count,
+            selected: v.selected,
+            category: v.category,
+            title: v.title,
+            subtitle: v.subtitle,
+            draw_priority: v.draw_priority,
+        }
+    }
+}
+
+/// One GeoJSON-style 2D polygon (exterior + optional holes) rendered in `RenderLayer::AppLayers`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndurePolygon2D {
+    pub id: String,
+    pub exterior: Vec<FfiGeoPoint2>,
+    #[uniffi(default = [])]
+    pub holes: Vec<Vec<FfiGeoPoint2>>,
+    pub fill_r: f32,
+    pub fill_g: f32,
+    pub fill_b: f32,
+    pub fill_a: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_r: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_g: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_b: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_a: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_width_px: f32,
+    #[uniffi(default = 0)]
+    pub z_order: i32,
+}
+
+impl From<FfiEndurePolygon2D> for EndurePolygon2D {
+    fn from(v: FfiEndurePolygon2D) -> Self {
+        Self {
+            id: v.id,
+            exterior: v.exterior.into_iter().map(|p| [p.lng, p.lat]).collect(),
+            holes: v.holes.into_iter().map(|ring| ring.into_iter().map(|p| [p.lng, p.lat]).collect()).collect(),
+            fill_rgba: [v.fill_r, v.fill_g, v.fill_b, v.fill_a],
+            stroke_rgba: [v.stroke_r, v.stroke_g, v.stroke_b, v.stroke_a],
+            stroke_width_px: v.stroke_width_px,
+            z_order: v.z_order,
+        }
+    }
+}
+
+/// One 2D polyline with optional outer casing rendered in `RenderLayer::AppLayers`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndurePolyline2D {
+    pub id: String,
+    pub points: Vec<FfiGeoPoint2>,
+    pub color_r: f32,
+    pub color_g: f32,
+    pub color_b: f32,
+    pub color_a: f32,
+    pub width_px: f32,
+    #[uniffi(default = 0.0)]
+    pub casing_r: f32,
+    #[uniffi(default = 0.0)]
+    pub casing_g: f32,
+    #[uniffi(default = 0.0)]
+    pub casing_b: f32,
+    #[uniffi(default = 0.0)]
+    pub casing_a: f32,
+    #[uniffi(default = 0.0)]
+    pub casing_width_px: f32,
+    #[uniffi(default = 0)]
+    pub z_order: i32,
+}
+
+impl From<FfiEndurePolyline2D> for EndurePolyline2D {
+    fn from(v: FfiEndurePolyline2D) -> Self {
+        Self {
+            id: v.id,
+            points: v.points.into_iter().map(|p| [p.lng, p.lat]).collect(),
+            color_rgba: [v.color_r, v.color_g, v.color_b, v.color_a],
+            width_px: v.width_px,
+            casing_rgba: [v.casing_r, v.casing_g, v.casing_b, v.casing_a],
+            casing_width_px: v.casing_width_px,
+            z_order: v.z_order,
+        }
+    }
+}
+
+/// One 2D circle / disc primitive rendered in `RenderLayer::AppLayers`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureCircle2D {
+    pub id: String,
+    pub lng: f64,
+    pub lat: f64,
+    #[uniffi(default = 8.0)]
+    pub radius_px: f32,
+    #[uniffi(default = 0.0)]
+    pub radius_m: f32,
+    pub fill_r: f32,
+    pub fill_g: f32,
+    pub fill_b: f32,
+    pub fill_a: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_r: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_g: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_b: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_a: f32,
+    #[uniffi(default = 0.0)]
+    pub stroke_px: f32,
+    #[uniffi(default = 0)]
+    pub z_order: i32,
+}
+
+impl From<FfiEndureCircle2D> for EndureCircle2D {
+    fn from(v: FfiEndureCircle2D) -> Self {
+        Self {
+            id: v.id,
+            lng: v.lng,
+            lat: v.lat,
+            radius_px: v.radius_px,
+            radius_m: v.radius_m,
+            fill_rgba: [v.fill_r, v.fill_g, v.fill_b, v.fill_a],
+            stroke_rgba: [v.stroke_r, v.stroke_g, v.stroke_b, v.stroke_a],
+            stroke_px: v.stroke_px,
+            z_order: v.z_order,
+        }
+    }
+}
+
+/// Kind of 2D app vector primitive returned by `FfiEndureVector2DHit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiEndureVector2DKind {
+    Polygon,
+    Polyline,
+    Circle,
+}
+
+impl From<EndureVector2DKind> for FfiEndureVector2DKind {
+    fn from(v: EndureVector2DKind) -> Self {
+        match v {
+            EndureVector2DKind::Polygon => Self::Polygon,
+            EndureVector2DKind::Polyline => Self::Polyline,
+            EndureVector2DKind::Circle => Self::Circle,
+        }
+    }
+}
+
+/// Hit-test result for 2D app vector layers (polygons, polylines, circles).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureVector2DHit {
+    pub layer_id: String,
+    pub feature_id: String,
+    pub kind: FfiEndureVector2DKind,
+}
+
+impl From<EndureVector2DHit> for FfiEndureVector2DHit {
+    fn from(v: EndureVector2DHit) -> Self {
+        Self { layer_id: v.layer_id, feature_id: v.feature_id, kind: v.kind.into() }
+    }
+}
+
+/// Hit-test result for a secondary MVT route feature returned by `pick_mvt_routes`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEndureMvtRouteHit {
+    pub id: String,
+    pub activity_type: String,
+    pub username: String,
+    pub display_name: String,
+    pub distance_m: f64,
+    pub created_at: String,
+}
+
+impl From<EndureMvtRouteHit> for FfiEndureMvtRouteHit {
+    fn from(v: EndureMvtRouteHit) -> Self {
+        Self {
+            id: v.id,
+            activity_type: v.activity_type,
+            username: v.username,
+            display_name: v.display_name,
+            distance_m: v.distance_m,
+            created_at: v.created_at,
+        }
+    }
+}
+
+/// Built-in Endure basemap visual presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiEndureStylePreset {
+    Light,
+    Dark,
+    AncientLight,
+    AncientDark,
+}
+
+impl From<FfiEndureStylePreset> for EndureStylePreset {
+    fn from(v: FfiEndureStylePreset) -> Self {
+        match v {
+            FfiEndureStylePreset::Light => Self::Light,
+            FfiEndureStylePreset::Dark => Self::Dark,
+            FfiEndureStylePreset::AncientLight => Self::AncientLight,
+            FfiEndureStylePreset::AncientDark => Self::AncientDark,
+        }
+    }
+}
+
+/// Parses the 32-byte IMKT v2 header and returns lightweight camelCase JSON metadata without
+/// retaining bytes, or `""` on error (logging a warning).
+#[uniffi::export]
+pub fn parse_immkit_v2_header_json(bytes: Vec<u8>) -> String {
+    match map_renderer::parse_immkit_v2_header_json(&bytes) {
+        Ok(json) => json,
+        Err(why) => {
+            log::warn!("failed to parse IMKT v2 header: {why}");
+            String::new()
+        }
+    }
+}
+
+/// Parses the IMKT v2 directory block from a prefix slice and returns lightweight camelCase JSON
+/// metadata without retaining bytes, or `""` on error (logging a warning).
+#[uniffi::export]
+pub fn parse_immkit_v2_directory_json(bytes: Vec<u8>) -> String {
+    match map_renderer::parse_immkit_v2_directory_json(&bytes) {
+        Ok(json) => json,
+        Err(why) => {
+            log::warn!("failed to parse IMKT v2 directory: {why}");
+            String::new()
+        }
+    }
+}
+
 /// The map's engine, drawing to one native window, or to a picture of its own.
 #[derive(uniffi::Object)]
 pub struct ImmersiveMapEngine {
@@ -999,7 +1651,21 @@ impl ImmersiveMapEngine {
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: Some(window), frame_pictures: Vec::new() }), labels, last_frame: Mutex::new(None) }))
+        Ok(Arc::new(Self {
+            drawing: Mutex::new(Drawing {
+                engine,
+                file_labels: settings.labels,
+                tiles,
+                label_modifiers: LabelModifiers::default(),
+                tile_addresses_override: None,
+                terrain_source_override: None,
+                ground_relief_enabled_override: None,
+                _window: Some(window),
+                frame_pictures: Vec::new(),
+            }),
+            labels,
+            last_frame: Mutex::new(None),
+        }))
     }
 
     /// An engine with no window, drawing to a picture of its own of
@@ -1016,7 +1682,21 @@ impl ImmersiveMapEngine {
             log::error!("the engine could not be made: {error}");
             MapEngineError::Creation { reason: error.to_string() }
         })?;
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: None, frame_pictures: Vec::new() }), labels, last_frame: Mutex::new(None) }))
+        Ok(Arc::new(Self {
+            drawing: Mutex::new(Drawing {
+                engine,
+                file_labels: settings.labels,
+                tiles,
+                label_modifiers: LabelModifiers::default(),
+                tile_addresses_override: None,
+                terrain_source_override: None,
+                ground_relief_enabled_override: None,
+                _window: None,
+                frame_pictures: Vec::new(),
+            }),
+            labels,
+            last_frame: Mutex::new(None),
+        }))
     }
 
     /// Holds the frames' clock at `seconds`, or lets it run again with
@@ -1377,8 +2057,23 @@ impl ImmersiveMapEngine {
     /// (`MapEngine::takes`): the view makes a new engine by that file, at
     /// this one's `camera_position`.
     pub fn set_style_file(&self, style_file: Vec<u8>, system_language: String) -> Result<bool, MapEngineError> {
-        let settings = settings_of(&style_file, &system_language)?;
+        let mut settings = settings_of(&style_file, &system_language)?;
         let mut drawing = self.engine();
+        if let Some((ref template, max_zoom)) = drawing.0.tile_addresses_override {
+            settings.tile_source = TileArchiveLocation::Addresses { template: template.clone(), max_zoom };
+            settings.maximum_zoom_level = i32::from(max_zoom);
+        }
+        if let Some((ref template, max_zoom)) = drawing.0.terrain_source_override {
+            settings.ground_relief.is_enabled = true;
+            settings.ground_relief.source.tile_url_template = template.clone();
+            settings.ground_relief.source.encoding = GroundReliefEncoding::Terrarium;
+            settings.ground_relief.displacement_maximum_zoom = i32::from(max_zoom);
+            settings.ground_relief.camera_terrain_zoom = settings.ground_relief.camera_terrain_zoom.min(i32::from(max_zoom));
+            settings.ground_relief.collapse_zoom = f64::INFINITY;
+        }
+        if let Some(enabled) = drawing.0.ground_relief_enabled_override {
+            settings.ground_relief.is_enabled = enabled;
+        }
         if !drawing.0.engine.takes(&drawing.0.tiles, &settings) {
             return Ok(false);
         }
@@ -1806,7 +2501,7 @@ impl ImmersiveMapEngine {
         }
     }
 
-    // ---- Endure Run 1: Procedural Buildings, Addressed/Landmark Model Tiles & Nearest-Hit Picking ----
+    // ---- Endure Run 1 & Run 2: Archives, Terrain, Buildings, Kits, Props, Water, Weather, Overlays, Avatar & Picking ----
 
     /// Configures the primary model-tile archive URL (PMTiles path/URL or addressed `{z}/{x}/{y}.tile` template).
     pub fn set_model_archive(&self, url: Option<String>) {
@@ -1818,15 +2513,143 @@ impl ImmersiveMapEngine {
         self.engine().set_landmark_archive_url(url);
     }
 
+    /// Overrides the vector tile URL template (`{z}`, `{x}`, `{y}`) and its maximum zoom at runtime.
+    pub fn set_tile_addresses(&self, template: String, max_zoom: u8) {
+        let mut drawing = self.engine();
+        drawing.0.tile_addresses_override = Some((template.clone(), max_zoom));
+        drawing.0.engine.set_tile_addresses(template, max_zoom);
+    }
+
+    /// Configures and enables a Terrarium terrain tile source (`{z}`, `{x}`, `{y}`) for 3D ground relief.
+    pub fn set_terrain_source(&self, template: String, max_zoom: u8) {
+        let mut drawing = self.engine();
+        drawing.0.terrain_source_override = Some((template.clone(), max_zoom));
+        drawing.0.ground_relief_enabled_override = Some(true);
+        drawing.0.engine.set_terrain_source(template, max_zoom);
+    }
+
+    /// Enables or disables 3D ground relief rendering.
+    pub fn set_ground_relief_enabled(&self, enabled: bool) {
+        let mut drawing = self.engine();
+        drawing.0.ground_relief_enabled_override = Some(enabled);
+        drawing.0.engine.set_ground_relief_enabled(enabled);
+    }
+
+    /// Enables or disables automatic low-zoom 3D globe presentation.
+    pub fn set_globe_enabled(&self, enabled: bool) {
+        self.engine().set_globe_enabled(enabled);
+    }
+
+    /// Enables or disables directional shadow mapping.
+    pub fn set_shadows_enabled(&self, enabled: bool) {
+        self.engine().set_shadows_enabled(enabled);
+    }
+
+    /// Whether directional shadow mapping is enabled.
+    pub fn shadows_enabled(&self) -> bool {
+        self.engine().shadows_enabled()
+    }
+
     /// Suppresses plain extruded basemap buildings matching `ids` (raw 44-bit OSM IDs or Protomaps feature IDs).
     pub fn set_hidden_building_ids(&self, ids: Vec<u64>) {
         self.engine().set_suppressed_building_ids(&ids);
+    }
+
+    /// Suppresses plain extruded buildings atomically for every `(z, x, y)` tile covered by
+    /// procedural Endure buildings (including z15 children of z14 quartered tiles).
+    pub fn set_procedural_covered_tiles(&self, tiles: Vec<FfiTileCoord>) {
+        let coords = tiles.into_iter().map(|t| (i32::from(t.z), t.x as i32, t.y as i32)).collect();
+        self.engine().set_procedural_covered_tiles(coords);
+    }
+
+    /// Returns the sorted, deduplicated 44-bit OSM IDs currently replaced by drawn 3D model tiles.
+    pub fn model_archive_replaced_osm_ids(&self) -> Vec<u64> {
+        self.engine().model_archive_replaced_osm_ids()
+    }
+
+    /// Number of 3D model tiles drawn in the most recent frame.
+    pub fn model_tile_drawn_count(&self) -> u32 {
+        self.engine().model_tile_drawn_count()
+    }
+
+    /// Total instanced prop/tree instances actively scheduled for drawing in the last frame.
+    pub fn endure_drawn_instanced_prop_count(&self) -> u32 {
+        self.engine().endure_drawn_instanced_prop_count()
+    }
+
+    /// Monotonically incremented whenever any new ground relief tile finishes loading or welds.
+    pub fn relief_revision(&self) -> u64 {
+        self.engine().relief_revision()
+    }
+
+    /// Bilinearly samples terrain elevation in metres at `(longitude, latitude)`
+    /// from the finest loaded relief tile, or `None` if no relief tile covers the point yet.
+    pub fn elevation(&self, longitude: f64, latitude: f64) -> Option<f32> {
+        self.engine().elevation(longitude, latitude).map(|v| v as f32)
+    }
+
+    /// Returns the current camera snapshot `(latitude, longitude, zoom, bearing, pitch)`.
+    pub fn camera_state_snapshot(&self) -> FfiCameraSnapshot {
+        let pos = self.engine().camera_state_snapshot().position;
+        FfiCameraSnapshot { latitude: pos[0], longitude: pos[1], zoom: pos[2], bearing: pos[3], pitch: pos[4] }
+    }
+
+    /// Smoothly flies (or snaps when `duration_sec <= 0`) to frame the geographic bounding box
+    /// within the padded viewport, capped at `max_zoom`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_bounds(
+        &self,
+        south_lat: f64,
+        west_lng: f64,
+        north_lat: f64,
+        east_lng: f64,
+        pad_top: f32,
+        pad_left: f32,
+        pad_bottom: f32,
+        pad_right: f32,
+        max_zoom: f64,
+        duration_sec: f64,
+    ) {
+        self.engine().fit_bounds(south_lat, west_lng, north_lat, east_lng, pad_top, pad_left, pad_bottom, pad_right, max_zoom, duration_sec);
+    }
+
+    /// Projects geographic `(lng, lat)` in degrees to device screen pixels `(x, y)`.
+    pub fn project_coordinate(&self, lng: f64, lat: f64) -> Option<FfiScreenPoint> {
+        self.engine().project_coordinate(lng, lat).map(|[x, y]| FfiScreenPoint { x, y })
+    }
+
+    /// Projects geographic `(lng, lat)` in degrees at `altitude_meters` above local ground
+    /// to device screen pixels `(x, y)`.
+    pub fn project_coordinate_at_altitude(&self, lng: f64, lat: f64, altitude_meters: f64) -> Option<FfiScreenPoint> {
+        self.engine().project_coordinate_at_altitude(lng, lat, altitude_meters).map(|[x, y]| FfiScreenPoint { x, y })
+    }
+
+    /// Unprojects device screen pixels `(screen_x, screen_y)` back to geographic `(lng, lat)` in degrees.
+    pub fn unproject_point(&self, screen_x: f32, screen_y: f32) -> Option<FfiGeoPoint2> {
+        self.engine().unproject_point(screen_x, screen_y).map(|[lng, lat]| FfiGeoPoint2 { lng, lat })
+    }
+
+    /// Clusters geographic points deterministically via shared `map_frame::cluster::cluster_points`.
+    pub fn cluster_points_2d(&self, points: Vec<FfiClusterInputPoint>, zoom: f64, radius_px: f64, max_zoom: f64) -> Vec<FfiClusterOutput> {
+        let converted: Vec<ClusterInputPoint> = points.into_iter().map(Into::into).collect();
+        self.engine().cluster_points_2d(&converted, zoom, radius_px, max_zoom).into_iter().map(Into::into).collect()
     }
 
     /// Updates the Endure environment uniform (sun/night/dusk/fog/snow/wetness/highlightSeed)
     /// and syncs `night` to the model-tile subsystem.
     pub fn set_endure_environment(&self, env: FfiEndureEnvironment) {
         self.engine().set_endure_environment(env.into());
+    }
+
+    /// Hot-swaps the active map style, scene colors, and label visibility to one of the
+    /// 4 built-in Endure `.imstyle` presets (`Light`, `Dark`, `AncientLight`, `AncientDark`).
+    pub fn set_endure_style_preset(&self, preset: FfiEndureStylePreset) {
+        let mut drawing = self.engine();
+        drawing.0.engine.set_endure_style_preset(preset.into());
+        let preset_labels = drawing.0.engine.label_settings();
+        drawing.0.file_labels = preset_labels.clone();
+        let labels = drawing.0.label_modifiers.over(&preset_labels);
+        drawing.0.engine.set_label_settings(labels);
     }
 
     /// Uploads procedural building palette v4 (sRGB Nearest) and facade atlas v2 (sRGB linear-mipmapped).
@@ -1863,8 +2686,147 @@ impl ImmersiveMapEngine {
     }
 
     /// Removes a procedural building tile by key.
-    pub fn remove_procedural_building_tile(&self, key: String) {
-        self.engine().remove_procedural_building_tile(&key);
+    pub fn remove_procedural_building_tile(&self, key: String) -> bool {
+        self.engine().remove_procedural_building_tile(&key)
+    }
+
+    /// Sets the highlighted procedural building seed (`0.0` clears highlight).
+    pub fn set_highlighted_building_seed(&self, seed: f32) {
+        self.engine().set_highlighted_building_seed(seed);
+    }
+
+    /// Currently highlighted procedural building seed (`0.0` = none).
+    pub fn highlighted_building_seed(&self) -> f32 {
+        self.engine().highlighted_building_seed()
+    }
+
+    // ---- Pack-Building Kit Tiles & IMKT v1/v2 ----
+
+    /// Uploads or replaces a shared sRGB pack palette texture (`Nearest` + `ClampToEdge`)
+    /// referenced by pack-building kit modules via `palette_id`.
+    pub fn set_kit_palette_rgba(&self, palette_id: String, rgba: Vec<u8>, width: u32, height: u32) {
+        if let Err(err) = self.engine().set_kit_palette_rgba(palette_id, &rgba, width, height) {
+            log::error!("failed to upload kit palette texture: {err}");
+        }
+    }
+
+    /// Registers or replaces a pack-building kit module mesh (`pos3 + normal3 + uv2`)
+    /// with standard and night-lit submesh index lists.
+    pub fn register_kit_module(&self, module_key: String, palette_id: String, vertices: Vec<f32>, std_indices: Vec<u32>, night_indices: Vec<u32>) {
+        if let Err(why) = self.engine().register_kit_module(module_key.clone(), palette_id, &vertices, &std_indices, &night_indices) {
+            log::warn!("failed to register kit module '{module_key}': {why}");
+        }
+    }
+
+    /// Returns `true` if `module_key` is currently cached on the GPU.
+    pub fn has_kit_module(&self, module_key: String) -> bool {
+        self.engine().has_kit_module(&module_key)
+    }
+
+    /// Validates and retains a raw `.immkit` binary pack in CPU memory without uploading unused
+    /// module geometry to the GPU. Returns the number of modules in the pack, or `0` on error.
+    pub fn load_kit_pack_immkit(&self, pack_name: String, bytes: Vec<u8>) -> u32 {
+        match self.engine().load_kit_pack_immkit(pack_name.clone(), bytes) {
+            Ok(count) => count as u32,
+            Err(why) => {
+                log::warn!("failed to load .immkit pack '{pack_name}': {why}");
+                0
+            }
+        }
+    }
+
+    /// Returns `true` if the `.immkit` pack `pack_name` is currently loaded in CPU memory.
+    pub fn has_kit_pack_immkit(&self, pack_name: String) -> bool {
+        self.engine().has_kit_pack_immkit(&pack_name)
+    }
+
+    /// Uploads one module from a loaded `.immkit` pack directly into GPU buffers.
+    pub fn register_kit_module_from_immkit(&self, pack_name: String, module_id: String, module_key: String, palette_id: String) -> bool {
+        match self.engine().register_kit_module_from_immkit(&pack_name, &module_id, module_key.clone(), palette_id) {
+            Ok(()) => true,
+            Err(why) => {
+                log::warn!("failed to register kit module '{module_key}' from pack '{pack_name}': {why}");
+                false
+            }
+        }
+    }
+
+    /// Releases the retained `.immkit` pack bytes for `pack_name` from CPU memory.
+    pub fn unload_kit_pack_immkit(&self, pack_name: String) {
+        let _ = self.engine().unload_kit_pack_immkit(&pack_name);
+    }
+
+    /// Parses the 32-byte IMKT v2 header and returns lightweight camelCase JSON metadata, or `""` on error.
+    pub fn parse_immkit_v2_header_json(&self, bytes: Vec<u8>) -> String {
+        parse_immkit_v2_header_json(bytes)
+    }
+
+    /// Parses the IMKT v2 directory block from a prefix slice and returns lightweight camelCase JSON metadata, or `""` on error.
+    pub fn parse_immkit_v2_directory_json(&self, bytes: Vec<u8>) -> String {
+        parse_immkit_v2_directory_json(bytes)
+    }
+
+    /// Decodes a single IMKT v2 module chunk (raw or RFC 1951 deflate-raw), uploads its GPU
+    /// buffers, and immediately drops any temporary CPU buffer so zero whole-pack CPU memory is retained.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_kit_module_immkit_v2_chunk(
+        &self,
+        module_key: String,
+        palette_id: String,
+        vertex_count: u32,
+        std_index_count: u32,
+        night_index_count: u32,
+        codec: u32,
+        chunk_bytes: Vec<u8>,
+    ) -> bool {
+        match self.engine().register_kit_module_immkit_v2_chunk(module_key.clone(), palette_id, vertex_count, std_index_count, night_index_count, codec, &chunk_bytes) {
+            Ok(()) => true,
+            Err(why) => {
+                log::warn!("failed to register IMKT v2 chunk '{module_key}': {why}");
+                false
+            }
+        }
+    }
+
+    /// Configures the LRU GPU memory cap for cached pack-building kit module meshes.
+    pub fn set_kit_mesh_budget_bytes(&self, budget_bytes: u64) {
+        self.engine().set_kit_mesh_budget_bytes(budget_bytes);
+    }
+
+    /// Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
+    /// grouped by `module_key` matching `ranges_json`, together with optional per-building pick spans.
+    #[uniffi::method(default(building_spans = []))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_kit_tile_instances(
+        &self,
+        tile_key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        instances: Vec<f32>,
+        ranges_json: String,
+        building_spans: Vec<FfiEndureKitBuildingPickSpan>,
+    ) {
+        let ranges = match map_renderer::parse_kit_tile_ranges_json(&ranges_json) {
+            Ok(parsed) => parsed,
+            Err(why) => {
+                log::warn!("invalid kit tile ranges JSON for tile '{tile_key}': {why}");
+                return;
+            }
+        };
+        let spans: Vec<EndureKitBuildingPickSpan> = building_spans.into_iter().map(Into::into).collect();
+        if let Err(why) = self.engine().upsert_kit_tile_instances(tile_key.clone(), tile_lat, tile_lng, &instances, ranges, spans) {
+            log::warn!("failed to upsert kit tile instances '{tile_key}': {why}");
+        }
+    }
+
+    /// Removes a single tile's pack-building kit instance buffer by key.
+    pub fn remove_kit_tile_instances(&self, tile_key: String) {
+        let _ = self.engine().remove_kit_tile_instances(&tile_key);
+    }
+
+    /// Clears all per-tile pack-building kit instance buffers.
+    pub fn clear_kit_tile_instances(&self) {
+        self.engine().clear_kit_tile_instances();
     }
 
     /// Registers per-building kit pick spans for nearest-hit ray picking.
@@ -1878,10 +2840,285 @@ impl ImmersiveMapEngine {
         self.engine().remove_kit_pick_spans(&key);
     }
 
-    /// Nearest-hit ray picking at `(screen_x, screen_y)` in device pixels across kit building spans,
-    /// archive/landmark models, procedural buildings, and terrain.
+    // ---- Instanced Environmental Props ----
+
+    /// Registers an instanced mesh asset for T1 kits & T3 props.
+    pub fn register_instanced_mesh(&self, asset_id: String, vertices: Vec<f32>, indices: Vec<u32>, texture_rgba: Option<Vec<u8>>, tex_w: u32, tex_h: u32) {
+        let texture = texture_rgba.as_deref().map(|bytes| (bytes, tex_w, tex_h));
+        if let Err(why) = self.engine().register_instanced_mesh(asset_id.clone(), &vertices, &indices, texture) {
+            log::warn!("failed to register instanced mesh '{asset_id}': {why}");
+        }
+    }
+
+    /// Sets or replaces an instanced placement batch for `asset_id`.
+    pub fn set_instanced_batch(&self, batch_key: String, asset_id: String, instances: Vec<FfiEndureInstance>) {
+        let converted = instances.into_iter().map(Into::into).collect();
+        if let Err(why) = self.engine().set_instanced_batch(batch_key.clone(), asset_id, converted) {
+            log::warn!("failed to set instanced batch '{batch_key}': {why}");
+        }
+    }
+
+    /// Removes an instanced placement batch by key.
+    pub fn remove_instanced_batch(&self, batch_key: String) -> bool {
+        self.engine().remove_instanced_batch(&batch_key)
+    }
+
+    // ---- Ground Water & Pool Coping ----
+
+    /// Uploads or replaces a ground water tile.
+    pub fn upsert_ground_water_tile(&self, key: String, tile_lat: f64, tile_lng: f64, vertices: Vec<f32>, indices: Vec<u32>) {
+        if let Err(why) = self.engine().upsert_ground_water_tile(key.clone(), tile_lat, tile_lng, &vertices, &indices) {
+            log::warn!("failed to upsert ground water tile '{key}': {why}");
+        }
+    }
+
+    /// Removes a ground water tile by key.
+    pub fn remove_ground_water_tile(&self, key: String) -> bool {
+        self.engine().remove_ground_water_tile(&key)
+    }
+
+    // ---- Weather, Overlays, 2D Vectors, Pins, Routes & User Location ----
+
+    /// Updates volumetric precipitation, clouds, and lightning bolt state.
+    pub fn set_weather_state(&self, weather: FfiEndureWeather) {
+        self.engine().set_weather_state(weather.into());
+    }
+
+    /// Sets terrain-draped 3D route ribbons.
+    pub fn set_draped_routes(&self, routes: Vec<FfiEndureDrapedRoute>) {
+        let converted = routes.into_iter().map(Into::into).collect();
+        self.engine().set_draped_routes(converted);
+    }
+
+    /// Updates the live user-location blue dot, pulsing accuracy ring, and compass heading cone.
+    pub fn set_user_location(&self, lng: f64, lat: f64, accuracy_m: f32, heading_deg: Option<f32>, visible: bool) {
+        self.engine().set_user_location(lng, lat, accuracy_m, heading_deg, visible);
+    }
+
+    /// Replaces the active set of GPU-rendered 2D screen-space pins & clusters.
+    pub fn set_pins_2d(&self, pins: Vec<FfiEndurePin2D>) {
+        let converted = pins.into_iter().map(Into::into).collect();
+        self.engine().set_pins_2d(converted);
+    }
+
+    /// Hit-tests GPU 2D pins at `(screen_x, screen_y)` in device pixels.
+    pub fn pick_pin_2d(&self, screen_x: f32, screen_y: f32) -> Option<FfiEndurePin2D> {
+        self.engine().pick_pin_2d(screen_x, screen_y).map(Into::into)
+    }
+
+    /// Sets 2D circles/discs (screen-pixel or ground-metre radius) for `layer_id`.
+    pub fn set_circles_2d(&self, layer_id: String, circles: Vec<FfiEndureCircle2D>) {
+        let converted = circles.into_iter().map(Into::into).collect();
+        self.engine().set_circles_2d(layer_id, converted);
+    }
+
+    /// Sets mitered 2D polylines (with optional casing) for `layer_id`.
+    pub fn set_polylines_2d(&self, layer_id: String, polylines: Vec<FfiEndurePolyline2D>) {
+        let converted = polylines.into_iter().map(Into::into).collect();
+        self.engine().set_polylines_2d(layer_id, converted);
+    }
+
+    /// Sets GeoJSON polygons (exterior + holes, earcut-triangulated) for `layer_id`.
+    pub fn set_geojson_polygons_2d(&self, layer_id: String, polygons: Vec<FfiEndurePolygon2D>) {
+        let converted = polygons.into_iter().map(Into::into).collect();
+        self.engine().set_geojson_polygons_2d(layer_id, converted);
+    }
+
+    /// Removes a 2D vector overlay layer by ID.
+    pub fn remove_vector_layer_2d(&self, layer_id: String) -> bool {
+        self.engine().remove_vector_layer_2d(&layer_id)
+    }
+
+    /// Hit-tests 2D app vector layers (circles -> polylines -> polygons) at `(screen_x, screen_y)`.
+    pub fn pick_vector_layer_2d(&self, screen_x: f32, screen_y: f32, radius_px: f32) -> Option<FfiEndureVector2DHit> {
+        self.engine().pick_vector_layer_2d(screen_x, screen_y, radius_px).map(Into::into)
+    }
+
+    /// Sets 3D extruded hazard/AQI/smoke overlay volumes.
+    pub fn set_overlay_volumes(&self, volumes: Vec<FfiEndureOverlayVolume>) {
+        let converted = volumes.into_iter().map(Into::into).collect();
+        self.engine().set_overlay_volumes(converted);
+    }
+
+    /// Configures or updates an external `{z}/{x}/{y}` raster tile overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_raster_overlay(&self, id: String, url_template: String, min_zoom: u8, max_zoom: u8, opacity: f32, fade_start_zoom: f32, fade_end_zoom: f32, visible: bool) {
+        self.engine().set_raster_overlay(id, url_template, min_zoom, max_zoom, opacity, fade_start_zoom, fade_end_zoom, visible);
+    }
+
+    /// Removes an external raster tile overlay and releases its cached GPU tiles.
+    pub fn remove_raster_overlay(&self, id: String) -> bool {
+        self.engine().remove_raster_overlay(&id)
+    }
+
+    /// Uploads a decoded RGBA8 tile directly into an external raster tile overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_raster_overlay_tile_rgba(&self, overlay_id: String, z: u8, x: u32, y: u32, width: u32, height: u32, rgba: Vec<u8>) -> bool {
+        match self.engine().upsert_raster_overlay_tile_rgba(&overlay_id, z, x, y, width, height, &rgba) {
+            Ok(()) => true,
+            Err(why) => {
+                log::warn!("failed to upsert raster overlay tile '{overlay_id}' {z}/{x}/{y}: {why}");
+                false
+            }
+        }
+    }
+
+    /// Configures or updates a secondary MVT route vector tile overlay (e.g. `endure-martin`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_mvt_route_overlay(
+        &self,
+        id: String,
+        url_template: String,
+        source_layer: String,
+        min_zoom: u8,
+        max_zoom: u8,
+        visible: bool,
+        filter_activity_types: Vec<String>,
+        selected_route_ids: Vec<String>,
+    ) {
+        self.engine().set_mvt_route_overlay(id, url_template, source_layer, min_zoom, max_zoom, visible, filter_activity_types, selected_route_ids);
+    }
+
+    /// Removes a secondary MVT route overlay by ID.
+    pub fn remove_mvt_route_overlay(&self, id: String) -> bool {
+        self.engine().remove_mvt_route_overlay(&id)
+    }
+
+    /// Clears cached tiles for an MVT route overlay so it re-fetches fresh tiles on next frame.
+    pub fn refresh_mvt_route_overlay(&self, id: String) -> bool {
+        self.engine().refresh_mvt_route_overlay(&id)
+    }
+
+    /// Tap hit-tests secondary MVT routes within `radius_px` (e.g. 22px for a 44x44px tap box).
+    pub fn pick_mvt_routes(&self, screen_x: f32, screen_y: f32, radius_px: f32) -> Vec<FfiEndureMvtRouteHit> {
+        self.engine().pick_mvt_routes(screen_x, screen_y, radius_px).into_iter().map(Into::into).collect()
+    }
+
+    // ---- Skinned GLB Scene Models (Avatar & Activity Props) ----
+
+    /// Registers or replaces a static or skinned GLB scene model by numeric `u32` ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_scene_model_from_glb(
+        &self,
+        id: u32,
+        glb_bytes: Vec<u8>,
+        lng: f64,
+        lat: f64,
+        elevation_m: f32,
+        bearing_deg: f32,
+        pitch_deg: f32,
+        roll_deg: f32,
+        scale: f32,
+        visible: bool,
+    ) -> Result<(), MapEngineError> {
+        self.engine()
+            .set_scene_model_from_glb(id as i32, &glb_bytes, lng, lat, elevation_m, bearing_deg, pitch_deg, roll_deg, scale, visible)
+            .map_err(|reason| {
+                log::error!("the scene model could not be loaded: {reason}");
+                MapEngineError::SceneModel { reason }
+            })
+    }
+
+    /// Updates a numeric-ID static or skinned scene model's pose, visibility, and optional joint matrices.
+    #[uniffi::method(default(joint_matrices = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_scene_model(
+        &self,
+        id: u32,
+        lng: f64,
+        lat: f64,
+        elevation_m: f32,
+        bearing_deg: f32,
+        pitch_deg: f32,
+        roll_deg: f32,
+        scale: f32,
+        visible: bool,
+        joint_matrices: Option<Vec<f32>>,
+    ) -> bool {
+        self.engine().update_scene_model(id as i32, lng, lat, elevation_m, bearing_deg, pitch_deg, roll_deg, scale, visible, joint_matrices.as_deref())
+    }
+
+    /// Toggles visibility of a numeric-ID scene model.
+    pub fn set_scene_model_visible(&self, id: u32, visible: bool) -> bool {
+        self.engine().set_scene_model_visible(id as i32, visible)
+    }
+
+    /// Removes a numeric-ID scene model.
+    pub fn remove_scene_model(&self, id: u32) -> bool {
+        self.engine().remove_scene_model(id as i32)
+    }
+
+    /// Returns the local scene-space AABB in glTF metres for a loaded numeric-ID scene model,
+    /// or `None` before load or after removal.
+    pub fn scene_model_local_bounds(&self, id: u64) -> Option<FfiSceneModelBounds> {
+        self.engine().scene_model_local_bounds(id as i32).map(|b| FfiSceneModelBounds {
+            min_x: b.min_x,
+            min_y: b.min_y,
+            min_z: b.min_z,
+            max_x: b.max_x,
+            max_y: b.max_y,
+            max_z: b.max_z,
+            height_meters: b.height_meters,
+            foot_offset_meters: b.foot_offset_meters.max(0.0),
+        })
+    }
+
+    // ---- Picking, Memory Stats & Render-on-Demand ----
+
+    /// Nearest-hit ray picking at `(screen_x, screen_y)` in device pixels across 2D pins, MVT routes,
+    /// instanced props, kit building spans, archive/landmark models, procedural buildings, ground water, and terrain.
     pub fn pick(&self, screen_x: f32, screen_y: f32) -> Option<FfiEndurePickResult> {
         self.engine().pick_endure(screen_x, screen_y).map(Into::into)
+    }
+
+    /// Separate-category resident GPU memory stats across Endure world & 2D subsystems as camelCase JSON.
+    pub fn endure_gpu_stats_json(&self) -> String {
+        self.engine().endure_gpu_stats_json()
+    }
+
+    /// Alias of `endure_gpu_stats_json` matching pre-Vulkan Kotlin bindings.
+    pub fn get_endure_gpu_stats_json(&self) -> String {
+        self.engine().endure_gpu_stats_json()
+    }
+
+    /// Resident GPU memory used exclusively by procedural building and ground water tiles (bytes).
+    pub fn get_building_and_water_gpu_bytes(&self) -> u64 {
+        self.engine().building_and_water_gpu_bytes()
+    }
+
+    /// Total GPU memory currently used by the Endure world subsystem (bytes).
+    pub fn endure_gpu_bytes(&self) -> u64 {
+        self.engine().endure_gpu_bytes()
+    }
+
+    /// Total GPU frames rendered on this engine instance.
+    pub fn frame_count(&self) -> u64 {
+        self.engine().frame_count()
+    }
+
+    /// Returns `true` when ambient animated effects (water, clouds, precip, wind, routes, or location pulse) exist.
+    pub fn has_ambient_animation(&self) -> bool {
+        self.engine().has_ambient_animation()
+    }
+
+    /// Returns `true` when ambient animations, camera flights, or fades require continuous redraws.
+    pub fn needs_continuous_redraw(&self) -> bool {
+        self.engine().needs_continuous_redraw()
+    }
+
+    /// Releases all dynamic Endure GPU resources (buildings, water, kits, props, routes, volumes).
+    pub fn clear_endure_resources(&self) {
+        self.engine().clear_endure_resources();
+    }
+
+    /// Returns `true` when a live Vulkan window/offscreen surface is attached (not parked via `leave_window`).
+    pub fn is_surface_attached(&self) -> bool {
+        self.engine().is_surface_attached()
+    }
+
+    /// Returns the active GPU backend identifier (`"vulkan"`).
+    pub fn backend_name(&self) -> String {
+        self.engine().backend_name().to_owned()
     }
 }
 

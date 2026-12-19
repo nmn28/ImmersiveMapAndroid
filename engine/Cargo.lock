@@ -469,7 +469,7 @@ dependencies = [
 [[package]]
 name = "ground-relief"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 dependencies = [
  "image-webp",
  "png",
@@ -617,7 +617,7 @@ dependencies = [
 [[package]]
 name = "layer-mesh"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 dependencies = [
  "earcut",
  "serde",
@@ -693,12 +693,12 @@ dependencies = [
 [[package]]
 name = "map-assets"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 
 [[package]]
 name = "map-camera"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 dependencies = [
  "map-geo",
 ]
@@ -706,7 +706,7 @@ dependencies = [
 [[package]]
 name = "map-frame"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 dependencies = [
  "map-camera",
  "map-geo",
@@ -718,13 +718,14 @@ dependencies = [
 [[package]]
 name = "map-geo"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 
 [[package]]
 name = "map-renderer"
 version = "0.15.2"
 dependencies = [
  "ash",
+ "earcut",
  "flate2",
  "gpu-allocator",
  "ground-relief",
@@ -739,6 +740,7 @@ dependencies = [
  "map-style-file",
  "map-visibility",
  "model-tile",
+ "mvt",
  "naga",
  "pmtiles",
  "png",
@@ -755,12 +757,12 @@ dependencies = [
 [[package]]
 name = "map-shaders"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 
 [[package]]
 name = "map-style"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 dependencies = [
  "map-geo",
  "mvt",
@@ -771,7 +773,7 @@ dependencies = [
 [[package]]
 name = "map-style-file"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 dependencies = [
  "prost",
  "prost-reflect",
@@ -782,7 +784,7 @@ dependencies = [
 [[package]]
 name = "map-visibility"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 dependencies = [
  "map-geo",
 ]
@@ -844,7 +846,7 @@ dependencies = [
 [[package]]
 name = "model-tile"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 dependencies = [
  "astc-decode",
 ]
@@ -852,7 +854,7 @@ dependencies = [
 [[package]]
 name = "mvt"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 
 [[package]]
 name = "naga"
@@ -979,7 +981,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "pmtiles"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 
 [[package]]
 name = "png"
@@ -1392,7 +1394,7 @@ dependencies = [
 [[package]]
 name = "system-glyphs"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 dependencies = [
  "map-style",
  "text-layout",
@@ -1431,7 +1433,7 @@ dependencies = [
 [[package]]
 name = "text-layout"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 dependencies = [
  "map-style",
  "serde",
@@ -1491,17 +1493,17 @@ dependencies = [
 [[package]]
 name = "tile-flattening"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 
 [[package]]
 name = "tile-loading"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 
 [[package]]
 name = "tile-parse"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=69fef9f9cb3830c8a4409489157be67e9d7c4afa#69fef9f9cb3830c8a4409489157be67e9d7c4afa"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=82df2ca08056032d87e25e518b41890f81915a13#82df2ca08056032d87e25e518b41890f81915a13"
 dependencies = [
  "earcut",
  "map-style",

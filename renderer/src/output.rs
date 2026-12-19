@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use ash::vk;
 
+use crate::endure::{EndureEnvironmentConfig, EndurePost};
 use crate::frame::{self, FrameContext, Picture, RenderSubsystem};
 use crate::fxaa::Fxaa;
 use crate::render_layer::RenderPassAvailability;
@@ -75,6 +76,10 @@ pub struct Output {
     targets: Targets,
     /// The last pass of a frame smoothed after it is drawn, and the picture the frame is drawn into for it.
     fxaa: Option<Fxaa>,
+    /// Optional Endure fullscreen bloom/post pass (`endure/endure-post.wgsl`), active only when enabled.
+    endure_post: Option<EndurePost>,
+    endure_post_env: EndureEnvironmentConfig,
+    endure_post_time: f32,
     target: Target,
     /// The pictures' format and the layout a frame leaves one in, and whether the world's edges are smooth.
     format: vk::Format,
@@ -82,6 +87,8 @@ pub struct Output {
     smooth: bool,
     /// Whether the frames are smoothed after they are drawn, as last asked: what a window to come is set up by.
     wants_fxaa: bool,
+    /// Whether Endure bloom/post-processing is currently requested.
+    wants_endure_post: bool,
 }
 
 impl Output {
@@ -104,35 +111,74 @@ impl Output {
     }
 
     fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, fxaa: bool, target: Target) -> Result<Output, VulkanError> {
-        let (pass, targets, fxaa) = Output::passes(device, format, left_in, smooth, fxaa, &target)?;
+        let (pass, targets, fxaa, endure_post) = Output::passes(device, format, left_in, smooth, fxaa, false, &target)?;
         let wants_fxaa = fxaa.is_some();
-        Ok(Output { device: device.clone(), ring: Ring::new(device)?, pass, targets, fxaa, target, format, left_in, smooth, wants_fxaa })
+        Ok(Output {
+            device: device.clone(),
+            ring: Ring::new(device)?,
+            pass,
+            targets,
+            fxaa,
+            endure_post,
+            endure_post_env: EndureEnvironmentConfig::default(),
+            endure_post_time: 0.0,
+            target,
+            format,
+            left_in,
+            smooth,
+            wants_fxaa,
+            wants_endure_post: false,
+        })
     }
 
     /// The frame's pass and what it draws into: the target's pictures, or
-    /// with `fxaa` a picture of the engine's own, which the last pass then
+    /// with `fxaa` / `endure_post` a picture of the engine's own, which the last pass then
     /// carries onto them. The two passes of the frame differ in nothing a
     /// pipeline is built by, so the pipelines of the one draw in the other.
-    fn passes(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, fxaa: bool, target: &Target) -> Result<(FramePass, Targets, Option<Fxaa>), VulkanError> {
+    #[allow(clippy::type_complexity)]
+    fn passes(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, fxaa: bool, endure_post: bool, target: &Target) -> Result<(FramePass, Targets, Option<Fxaa>, Option<EndurePost>), VulkanError> {
+        if endure_post {
+            let post = EndurePost::new(device, format, left_in, target.size(), &target.views())?;
+            let pass = FramePass::new(device, format, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, smooth)?;
+            let targets = Targets::new(device, &pass, target.size(), target.turn(), &[post.scene().view()])?;
+            return Ok((pass, targets, None, Some(post)));
+        }
         if !fxaa {
             let pass = FramePass::new(device, format, left_in, smooth)?;
             let targets = Targets::new(device, &pass, target.size(), target.turn(), &target.views())?;
-            return Ok((pass, targets, None));
+            return Ok((pass, targets, None, None));
         }
         let fxaa = Fxaa::new(device, format, left_in, target.size(), &target.views())?;
         let pass = FramePass::new(device, format, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, smooth)?;
         let targets = Targets::new(device, &pass, target.size(), target.turn(), &[fxaa.scene().view()])?;
-        Ok((pass, targets, Some(fxaa)))
+        Ok((pass, targets, Some(fxaa), None))
     }
 
     /// Smooths the frames to come after they are drawn (`fxaa`), or no longer does.
     pub fn set_fxaa(&mut self, fxaa: bool) -> Result<(), VulkanError> {
         self.wants_fxaa = fxaa;
-        if fxaa == self.fxaa.is_some() || self.is_parked() {
+        if self.wants_endure_post || fxaa == self.fxaa.is_some() || self.is_parked() {
             return Ok(());
         }
-        (self.pass, self.targets, self.fxaa) = Output::passes(&self.device, self.format, self.left_in, self.smooth, fxaa, &self.target)?;
+        (self.pass, self.targets, self.fxaa, self.endure_post) = Output::passes(&self.device, self.format, self.left_in, self.smooth, fxaa, false, &self.target)?;
         Ok(())
+    }
+
+    /// Enables or disables Endure fullscreen bloom/post-processing (`endure/endure-post.wgsl`).
+    pub fn set_endure_post(&mut self, enabled: bool) -> Result<(), VulkanError> {
+        self.wants_endure_post = enabled;
+        if enabled == self.endure_post.is_some() || self.is_parked() {
+            return Ok(());
+        }
+        self.device.wait_idle();
+        (self.pass, self.targets, self.fxaa, self.endure_post) = Output::passes(&self.device, self.format, self.left_in, self.smooth, self.wants_fxaa, enabled, &self.target)?;
+        Ok(())
+    }
+
+    /// Updates environment/time parameters consumed by `EndurePost` when active.
+    pub fn set_endure_post_params(&mut self, env: EndureEnvironmentConfig, time_seconds: f32) {
+        self.endure_post_env = env;
+        self.endure_post_time = time_seconds;
     }
 
     /// Whether the window is gone and another is waited for (`leave_window`).
@@ -174,7 +220,7 @@ impl Output {
             return Ok(false);
         }
         self.target = Target::Window(Box::new(swapchain));
-        (self.pass, self.targets, self.fxaa) = Output::passes(&self.device, self.format, self.left_in, self.smooth, self.wants_fxaa, &self.target)?;
+        (self.pass, self.targets, self.fxaa, self.endure_post) = Output::passes(&self.device, self.format, self.left_in, self.smooth, self.wants_fxaa, self.wants_endure_post, &self.target)?;
         Ok(true)
     }
 
@@ -211,12 +257,14 @@ impl Output {
             }
         }
         let views = self.target.views();
-        let pictures = match &mut self.fxaa {
-            Some(fxaa) => {
-                fxaa.resize(&self.device, self.format, self.target.size(), &views)?;
-                vec![fxaa.scene().view()]
-            }
-            None => views,
+        let pictures = if let Some(post) = &mut self.endure_post {
+            post.resize(&self.device, self.format, self.target.size(), &views)?;
+            vec![post.scene().view()]
+        } else if let Some(fxaa) = &mut self.fxaa {
+            fxaa.resize(&self.device, self.format, self.target.size(), &views)?;
+            vec![fxaa.scene().view()]
+        } else {
+            views
         };
         self.targets = Targets::new(&self.device, &self.pass, self.target.size(), self.target.turn(), &pictures)?;
         Ok(())
@@ -247,10 +295,13 @@ impl Output {
             self.ring.submit(frame, None)?;
             return Ok(false);
         };
-        // A frame smoothed after it is drawn goes into the one picture of the engine's own.
-        let picture = Picture { pass: &self.pass, targets: &self.targets, index: if self.fxaa.is_some() { 0 } else { index }, clear_color, shadows };
+        // A frame smoothed or post-processed after it is drawn goes into the one picture of the engine's own.
+        let redirected = self.endure_post.is_some() || self.fxaa.is_some();
+        let picture = Picture { pass: &self.pass, targets: &self.targets, index: if redirected { 0 } else { index }, clear_color, shadows };
         frame::draw(&self.device, &frame, &picture, &layers, context, subsystems);
-        if let Some(fxaa) = &self.fxaa {
+        if let Some(post) = &self.endure_post {
+            post.draw(&self.device, &frame, index, &self.endure_post_env, self.endure_post_time);
+        } else if let Some(fxaa) = &self.fxaa {
             fxaa.draw(&self.device, &frame, index);
         }
         match &self.target {

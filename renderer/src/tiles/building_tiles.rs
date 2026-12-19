@@ -19,7 +19,7 @@
 //! (`versioned_tiles::source`), and a tile is parsed as it loads: another
 //! style or another version of the parser reads the same bytes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,7 +30,7 @@ use map_frame::buildings::coverage::{self, BuildingPlacement, TileState};
 use map_frame::planner::Slot;
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use map_style::style::{AnyMapStyle, MapStyleRuntime, TilePolygonStyle};
-use tile_parse::buildings::packing::ModelRanges;
+use tile_parse::buildings::packing::{IndexRun, ModelRanges};
 use tile_parse::buildings::roofs::BuildingRoofs;
 use tile_parse::buildings::tile_parser::{BuildingTileParser, PreparedBuildingTile};
 
@@ -70,6 +70,8 @@ pub struct BuildingTile {
     pub anchors: Vec<[f32; 2]>,
     /// Where the buildings each model stands in for lie in the indices (`hidden_buildings`).
     pub model_ranges: ModelRanges,
+    /// Where each basemap building's indices lie, keyed by 44-bit OSM feature ID (for archive/app hiding).
+    pub feature_id_ranges: BTreeMap<u64, Vec<IndexRun>>,
     /// The style lays the buildings flat: they never stand.
     pub is_flat: bool,
     pub roofs: Arc<BuildingRoofs>,
@@ -114,6 +116,7 @@ impl BuildingTileMaker {
             quarter_index_starts: meta.quarter_index_starts,
             anchors: meta.building_anchors,
             model_ranges: meta.model_ranges,
+            feature_id_ranges: meta.feature_id_ranges,
             is_flat: meta.is_flat,
             roofs: Arc::new(roofs),
             buffer,

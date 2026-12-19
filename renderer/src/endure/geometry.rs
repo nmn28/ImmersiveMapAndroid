@@ -1,20 +1,39 @@
 // Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
 // SPDX-License-Identifier: MIT
 
-//! Float64 floating-origin coordinate transforms, strict v2 procedural building
-//! buffer validation, and archive-model footprint suppression helpers.
+//! Float64 floating-origin coordinate transforms, unified Flat + Globe surface
+//! projection, strict v2 procedural building buffer validation, route/volume/cloud
+//! mesh builders, and archive-model footprint suppression helpers.
 
+use std::f64::consts::PI;
+
+use map_camera::{CameraFrame, Presentation, SurfaceMode};
 use map_frame::planner::T;
 use map_geo::FlatRenderState;
-use map_geo::matrix::Mat4;
+use map_geo::matrix::{self, Mat4};
 use map_geo::projection::{
-    latitude_from_normalized_world_y, longitude_from_normalized_world_x, max_mercator_latitude,
-    world_mercator, world_units_per_meter, wrap_normalized_world_x, y_mercator_normalized,
+    EARTH_CIRCUMFERENCE_METERS, latitude_from_normalized_world_y, longitude_from_normalized_world_x,
+    max_mercator_latitude, world_mercator, world_units_per_meter, wrap_normalized_world_x,
+    y_mercator_normalized,
 };
 
+use crate::globe::{GlobeFrameConstants, earth_direction};
 use crate::tiles::hidden_buildings::ArchiveModelFootprint;
 
-use super::types::ENDURE_BUILDING_VERTEX_FLOATS;
+use super::picking::unproject_screen_ray;
+use super::types::{
+    ENDURE_BUILDING_VERTEX_FLOATS, EndureDrapedRoute, EndureInstanceInput, EndureOverlayVolume,
+    KIT_FULL_DENSITY_ZOOM, KIT_MINIMUM_ZOOM,
+};
+
+/// Active ground-relief scaling state for a single frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EndureReliefFrame {
+    pub is_active: bool,
+    pub datum_metres: f64,
+    /// `world_units_per_metre * strength`
+    pub rise_per_metre: f64,
+}
 
 fn wrap_signed(x: f64, size: f64) -> f64 {
     if !size.is_finite() || size <= 0.0 {
@@ -39,6 +58,16 @@ pub fn geo_to_flat_world(lng_deg: f64, lat_deg: f64, elev_m: f64, flat: &FlatRen
     ([x_world, y_world, elev_m * units_per_m], units_per_m)
 }
 
+/// Converts geographic `(lng_deg, lat_deg, elev_m)` into flat render world space accounting
+/// for active ground relief (`(elev_m - datum_metres) * rise_per_metre`).
+pub fn geo_to_flat_world_relief(lng_deg: f64, lat_deg: f64, elev_m: f64, flat: &FlatRenderState, relief: EndureReliefFrame) -> ([f64; 3], f64) {
+    let (mut pos, units_per_m) = geo_to_flat_world(lng_deg, lat_deg, elev_m, flat);
+    if relief.is_active {
+        pos[2] = (elev_m - relief.datum_metres) * relief.rise_per_metre;
+    }
+    (pos, units_per_m)
+}
+
 /// Inverse of [`geo_to_flat_world`] for horizontal `(x_world, y_world)` -> `(lng_deg, lat_deg)`.
 pub fn flat_world_to_geo(world_xy: [f64; 2], flat: &FlatRenderState) -> (f64, f64) {
     let map_size = flat.render_map_size.max(1e-12);
@@ -49,6 +78,14 @@ pub fn flat_world_to_geo(world_xy: [f64; 2], flat: &FlatRenderState) -> (f64, f6
     let lon_deg = longitude_from_normalized_world_x(nx).to_degrees();
     let lat_deg = latitude_from_normalized_world_y(norm_y).to_degrees();
     (lon_deg, lat_deg)
+}
+
+/// Converts slippy tile `(z, x, y)` + local `(u, v)` in `[0, 1]` (north-down `v`) to `(lng_deg, lat_deg)`.
+pub fn tile_uv_to_geo(z: u8, x: u32, y: u32, u: f64, v: f64) -> (f64, f64) {
+    let n = f64::from(1u32 << u32::from(z.min(24)));
+    let nx = wrap_normalized_world_x((f64::from(x) + u) / n);
+    let ny = ((f64::from(y) + v) / n).clamp(0.0, 1.0);
+    (longitude_from_normalized_world_x(nx).to_degrees(), latitude_from_normalized_world_y(ny).to_degrees())
 }
 
 /// Parses an Endure tile key of the form `"z/x/y"` (or `"prefix:z/x/y"`) into a Mercator tile `T`.
@@ -93,6 +130,99 @@ pub fn tile_local_model_matrix(tile_lat: f64, tile_lng: f64, flat: &FlatRenderSt
     (model, origin, u)
 }
 
+/// Linearly ramps drawn kit instance share from `0.25` at `KIT_MINIMUM_ZOOM` (14.5)
+/// to `1.0` at `KIT_FULL_DENSITY_ZOOM` (16.5), returning `0.0` below `KIT_MINIMUM_ZOOM`.
+pub fn kit_density_share(zoom: f64) -> f32 {
+    if zoom < KIT_MINIMUM_ZOOM {
+        return 0.0;
+    }
+    let span = (KIT_FULL_DENSITY_ZOOM - KIT_MINIMUM_ZOOM).max(1e-6);
+    let t = ((zoom - KIT_MINIMUM_ZOOM) / span).clamp(0.0, 1.0);
+    (0.25 + 0.75 * t) as f32
+}
+
+/// Prefix-slices one non-empty `KitTileRange` using `ceil(count * share).clamp(1, count)` semantics.
+pub fn kit_thinned_count(instance_count: u32, share: f32) -> u32 {
+    if instance_count == 0 || share <= 0.0 {
+        return 0;
+    }
+    ((instance_count as f32 * share).ceil() as u32).clamp(1, instance_count)
+}
+
+fn rot_z(a: f64) -> Mat4 {
+    let (s, c) = a.sin_cos();
+    #[rustfmt::skip]
+    let m = [
+        c,   s,   0.0, 0.0,
+        -s,  c,   0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    m
+}
+
+fn rot_x(a: f64) -> Mat4 {
+    let (s, c) = a.sin_cos();
+    #[rustfmt::skip]
+    let m = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, c,   s,   0.0,
+        0.0, -s,  c,   0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    m
+}
+
+fn rot_y(a: f64) -> Mat4 {
+    let (s, c) = a.sin_cos();
+    #[rustfmt::skip]
+    let m = [
+        c,   0.0, -s,  0.0,
+        0.0, 1.0, 0.0, 0.0,
+        s,   0.0, c,   0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    m
+}
+
+/// Computes the float64 world matrix for an instanced environmental prop with optional
+/// ground-relief height (`ground_m`) when `inst.relative_to_ground` is set.
+pub fn instance_world_matrix_with_ground(
+    inst: &EndureInstanceInput,
+    ground_m: Option<f32>,
+    flat: &FlatRenderState,
+    relief: EndureReliefFrame,
+) -> (Mat4, [f64; 3], f64) {
+    let elev_m = if inst.relative_to_ground {
+        let base = if relief.is_active {
+            let g = f64::from(ground_m.unwrap_or(relief.datum_metres as f32));
+            if inst.clamp_sea_level { g.max(0.0) } else { g }
+        } else {
+            0.0
+        };
+        base + f64::from(inst.elev_m)
+    } else {
+        f64::from(inst.elev_m)
+    };
+    let (pos, u) = geo_to_flat_world_relief(inst.lng, inst.lat, elev_m, flat, relief);
+    let sx = f64::from(inst.scale_xyz[0]) * u;
+    let sy = f64::from(inst.scale_xyz[1]) * u;
+    let sz = f64::from(inst.scale_xyz[2]) * u;
+    #[rustfmt::skip]
+    let scale_m: Mat4 = [
+        sx,  0.0, 0.0, 0.0,
+        0.0, sy,  0.0, 0.0,
+        0.0, 0.0, sz,  0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let r = matrix::multiply(&rot_z(f64::from(inst.yaw_rad)), &matrix::multiply(&rot_x(f64::from(inst.pitch_rad)), &rot_y(f64::from(inst.roll_rad))));
+    let mut m = matrix::multiply(&r, &scale_m);
+    m[12] = pos[0];
+    m[13] = pos[1];
+    m[14] = pos[2];
+    (m, pos, u)
+}
+
 /// Computes local-space AABB `(min, max)` over an interleaved vertex slice.
 pub fn compute_vertex_aabb(vertices: &[f32], stride_floats: usize) -> Option<([f32; 3], [f32; 3])> {
     if stride_floats < 3 || vertices.len() < stride_floats {
@@ -109,6 +239,197 @@ pub fn compute_vertex_aabb(vertices: &[f32], stride_floats: usize) -> Option<([f
     Some((min, max))
 }
 
+/// Builds a smooth mitered 3D terrain-draped route ribbon for `endure-overlays.wgsl` (`vs_route`).
+/// Vertex layout: `pos: [f32; 3], uv: [f32; 2], color: [f32; 4]` (9 floats = 36 bytes).
+pub fn build_draped_route_mesh(
+    route: &EndureDrapedRoute,
+    flat: &FlatRenderState,
+    relief: EndureReliefFrame,
+    elev_sampler: &dyn Fn(f64, f64) -> Option<f32>,
+) -> (Vec<f32>, Vec<u32>) {
+    if route.points.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut world_pts = Vec::with_capacity(route.points.len());
+    let mut half_widths = Vec::with_capacity(route.points.len());
+    let mut cum_dist = Vec::with_capacity(route.points.len());
+    let mut total_dist = 0.0f64;
+
+    for (i, &[lng, lat, fallback_elev]) in route.points.iter().enumerate() {
+        let terrain_elev = elev_sampler(lng, lat).map_or(fallback_elev, f64::from);
+        let elev = terrain_elev + f64::from(route.elev_offset_m);
+        let (p, u) = geo_to_flat_world_relief(lng, lat, elev, flat, relief);
+        if i > 0 {
+            let prev: [f64; 3] = world_pts[i - 1];
+            total_dist += (p[0] - prev[0]).hypot(p[1] - prev[1]);
+        }
+        world_pts.push(p);
+        half_widths.push(f64::from(route.width_m.max(0.5)) * 0.5 * u);
+        cum_dist.push(total_dist);
+    }
+
+    let inv_total = if total_dist > 1e-12 { 1.0 / total_dist } else { 0.0 };
+    let n = world_pts.len();
+    let mut verts = Vec::with_capacity(n * 2 * 9);
+    let mut indices = Vec::with_capacity((n - 1) * 6);
+
+    for i in 0..n {
+        let p = world_pts[i];
+        let hw = half_widths[i];
+        let v = (cum_dist[i] * inv_total) as f32;
+
+        let dir_prev = if i > 0 {
+            let d = [p[0] - world_pts[i - 1][0], p[1] - world_pts[i - 1][1]];
+            let l = d[0].hypot(d[1]);
+            (l > 1e-12).then(|| [d[0] / l, d[1] / l])
+        } else {
+            None
+        };
+        let dir_next = if i + 1 < n {
+            let d = [world_pts[i + 1][0] - p[0], world_pts[i + 1][1] - p[1]];
+            let l = d[0].hypot(d[1]);
+            (l > 1e-12).then(|| [d[0] / l, d[1] / l])
+        } else {
+            None
+        };
+
+        let (miter_x, miter_y) = match (dir_prev, dir_next) {
+            (Some(a), Some(b)) => {
+                let n0 = [-a[1], a[0]];
+                let n1 = [-b[1], b[0]];
+                let mx = n0[0] + n1[0];
+                let my = n0[1] + n1[1];
+                let ml = mx.hypot(my);
+                if ml > 1e-6 {
+                    let ux = mx / ml;
+                    let uy = my / ml;
+                    let dot = (ux * n0[0] + uy * n0[1]).max(0.35);
+                    let scale = (1.0 / dot).min(2.2);
+                    (ux * hw * scale, uy * hw * scale)
+                } else {
+                    (n0[0] * hw, n0[1] * hw)
+                }
+            }
+            (Some(a), None) => (-a[1] * hw, a[0] * hw),
+            (None, Some(b)) => (-b[1] * hw, b[0] * hw),
+            (None, None) => (hw, 0.0),
+        };
+
+        let left = [(p[0] + miter_x) as f32, (p[1] + miter_y) as f32, p[2] as f32];
+        let right = [(p[0] - miter_x) as f32, (p[1] - miter_y) as f32, p[2] as f32];
+        verts.extend_from_slice(&[left[0], left[1], left[2], -1.0, v, route.color_rgba[0], route.color_rgba[1], route.color_rgba[2], route.color_rgba[3]]);
+        verts.extend_from_slice(&[right[0], right[1], right[2], 1.0, v, route.color_rgba[0], route.color_rgba[1], route.color_rgba[2], route.color_rgba[3]]);
+
+        if i + 1 < n {
+            let base = (i * 2) as u32;
+            indices.extend_from_slice(&[base, base + 1, base + 2, base + 1, base + 3, base + 2]);
+        }
+    }
+
+    (verts, indices)
+}
+
+/// Builds extruded 3D column or perimeter geometry for `endure-overlays.wgsl` (`vs_volume`).
+/// Vertex layout: `pos: [f32; 3], normal: [f32; 3], color: [f32; 4], height_frac: f32` (11 floats = 44 bytes).
+pub fn build_overlay_volume_mesh(
+    volume: &EndureOverlayVolume,
+    flat: &FlatRenderState,
+    relief: EndureReliefFrame,
+    elev_sampler: &dyn Fn(f64, f64) -> Option<f32>,
+) -> (Vec<f32>, Vec<u32>) {
+    let mut ring_world: Vec<[f64; 2]> = Vec::new();
+    let base_elev = elev_sampler(volume.center_lng_lat[0], volume.center_lng_lat[1])
+        .map_or(f64::from(volume.base_elev_m), |e| f64::from(e) + f64::from(volume.base_elev_m));
+    let (center_w, u) = geo_to_flat_world_relief(volume.center_lng_lat[0], volume.center_lng_lat[1], base_elev, flat, relief);
+    let top_z = if relief.is_active {
+        center_w[2] + f64::from(volume.height_m.max(1.0)) * relief.rise_per_metre
+    } else {
+        center_w[2] + f64::from(volume.height_m.max(1.0)) * u
+    };
+    let bot_z = center_w[2];
+
+    if volume.ring_lng_lat.len() >= 3 {
+        for &[lng, lat] in &volume.ring_lng_lat {
+            let (p, _) = geo_to_flat_world_relief(lng, lat, base_elev, flat, relief);
+            ring_world.push([p[0], p[1]]);
+        }
+    } else {
+        let segs = 16usize;
+        let r = f64::from(volume.radius_m.max(2.0)) * u;
+        for i in 0..segs {
+            let a = (i as f64 / segs as f64) * 2.0 * PI;
+            ring_world.push([center_w[0] + r * a.cos(), center_w[1] + r * a.sin()]);
+        }
+    }
+
+    let n = ring_world.len();
+    if n < 3 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut verts = Vec::with_capacity(n * 4 * 11);
+    let mut indices = Vec::with_capacity(n * 6 + n * 3);
+    let c = volume.color_rgba;
+
+    for i in 0..n {
+        let p0 = ring_world[i];
+        let p1 = ring_world[(i + 1) % n];
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let len = dx.hypot(dy).max(1e-12);
+        let nx = (dy / len) as f32;
+        let ny = (-dx / len) as f32;
+
+        let base_v = (verts.len() / 11) as u32;
+        verts.extend_from_slice(&[p0[0] as f32, p0[1] as f32, bot_z as f32, nx, ny, 0.0, c[0], c[1], c[2], c[3], 0.0]);
+        verts.extend_from_slice(&[p1[0] as f32, p1[1] as f32, bot_z as f32, nx, ny, 0.0, c[0], c[1], c[2], c[3], 0.0]);
+        verts.extend_from_slice(&[p1[0] as f32, p1[1] as f32, top_z as f32, nx, ny, 0.0, c[0], c[1], c[2], c[3], 1.0]);
+        verts.extend_from_slice(&[p0[0] as f32, p0[1] as f32, top_z as f32, nx, ny, 0.0, c[0], c[1], c[2], c[3], 1.0]);
+        indices.extend_from_slice(&[base_v, base_v + 1, base_v + 2, base_v, base_v + 2, base_v + 3]);
+    }
+
+    let center_idx = (verts.len() / 11) as u32;
+    verts.extend_from_slice(&[center_w[0] as f32, center_w[1] as f32, top_z as f32, 0.0, 0.0, 1.0, c[0], c[1], c[2], c[3], 1.0]);
+    for p in &ring_world {
+        verts.extend_from_slice(&[p[0] as f32, p[1] as f32, top_z as f32, 0.0, 0.0, 1.0, c[0], c[1], c[2], c[3], 1.0]);
+    }
+    for i in 0..n {
+        let a = center_idx + 1 + i as u32;
+        let b = center_idx + 1 + ((i + 1) % n) as u32;
+        indices.extend_from_slice(&[center_idx, a, b]);
+    }
+
+    (verts, indices)
+}
+
+/// Builds a unit upper-hemisphere dome mesh (`vec3f` vertices) for `endure-weather.wgsl` (`vs_clouds`).
+pub fn build_cloud_dome_mesh(rings: u32, sectors: u32) -> (Vec<f32>, Vec<u32>) {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    for r in 0..=rings {
+        let elev = (r as f64 / rings as f64) * (PI * 0.5);
+        let z = elev.sin() as f32;
+        let rad = elev.cos();
+        for s in 0..=sectors {
+            let az = (s as f64 / sectors as f64) * (2.0 * PI);
+            verts.push((rad * az.cos()) as f32);
+            verts.push((rad * az.sin()) as f32);
+            verts.push(z);
+        }
+    }
+    let stride = sectors + 1;
+    for r in 0..rings {
+        for s in 0..sectors {
+            let i0 = r * stride + s;
+            let i1 = i0 + 1;
+            let i2 = i0 + stride;
+            let i3 = i2 + 1;
+            indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+        }
+    }
+    (verts, indices)
+}
+
 /// Validates that a procedural building tile buffer strictly uses the v2 14-float (56-byte) layout
 /// (`pos3 + normal3 + uv2 + wall_uv2 + seed_facade4`). Legacy v1 (12-float, no `wall_uv`)
 /// and wrong-stride / out-of-bounds buffers are rejected loudly with an explicit `Err(String)`.
@@ -118,39 +439,47 @@ pub fn validate_procedural_building_buffer(vertices: &[f32], opaque_indices: &[u
     }
     if !vertices.len().is_multiple_of(ENDURE_BUILDING_VERTEX_FLOATS) {
         let v1_hint = if vertices.len() >= 12 && vertices.len().is_multiple_of(12) {
-            " (looks like unsupported legacy v1 12-float layout without wall_uv; v1 fallback has been removed)"
+            " (buffer length is a multiple of 12 floats — looks like legacy v1 12-float layout without wall_uv!)"
         } else {
             ""
         };
         return Err(format!(
-            "invalid procedural building vertex buffer length {}: must be a multiple of {} floats (v2 layout with wall_uv){v1_hint}",
+            "procedural building vertices length {} is not a multiple of v2 stride {} floats (56 bytes){v1_hint}",
             vertices.len(),
             ENDURE_BUILDING_VERTEX_FLOATS
         ));
     }
     let vertex_count = (vertices.len() / ENDURE_BUILDING_VERTEX_FLOATS) as u32;
-    if let Some(&bad) = opaque_indices.iter().chain(contact_indices.iter()).find(|&&idx| idx >= vertex_count) {
-        let v1_hint = if vertices.len() >= 12 && vertices.len().is_multiple_of(12) && bad < (vertices.len() / 12) as u32 {
-            " (index matches legacy v1 12-float vertex count; v1 layout fallback is unsupported)"
-        } else {
-            ""
-        };
-        return Err(format!("procedural building index {bad} out of bounds for {vertex_count} v2 ({ENDURE_BUILDING_VERTEX_FLOATS}-float) vertices{v1_hint}"));
-    }
+    let check_indices = |label: &str, indices: &[u32]| -> Result<(), String> {
+        if !indices.len().is_multiple_of(3) {
+            return Err(format!("procedural building {label} index count {} is not a multiple of 3", indices.len()));
+        }
+        if let Some(&bad) = indices.iter().find(|&&i| i >= vertex_count) {
+            let v1_hint = if vertices.len().is_multiple_of(12) && bad < (vertices.len() / 12) as u32 {
+                " (index fits legacy v1 12-float vertex count — verify client emits v2 14-float vertices!)"
+            } else {
+                ""
+            };
+            return Err(format!("procedural building {label} index {bad} out of bounds for {vertex_count} v2 vertices{v1_hint}"));
+        }
+        Ok(())
+    };
+    check_indices("opaque", opaque_indices)?;
+    check_indices("contact", contact_indices)?;
     Ok(())
 }
 
-/// Returns `true` if a non-landmark instanced prop at `(lng_deg, lat_deg, elev_m)` falls inside
-/// any currently drawn archive model's 3D footprint and should be suppressed.
-pub fn is_prop_suppressed_by_model_footprints(lng_deg: f64, lat_deg: f64, elev_m: f32, is_landmark: bool, footprints: &[ArchiveModelFootprint]) -> bool {
+/// Checks whether a non-landmark environmental prop at `(lng, lat, elev_m)` is suppressed
+/// by any active archive model footprint (`ReplacedBuildings::model_footprints`).
+pub fn is_prop_suppressed_by_model_footprints(lng: f64, lat: f64, elev_m: f32, is_landmark: bool, footprints: &[ArchiveModelFootprint]) -> bool {
     if is_landmark || footprints.is_empty() {
         return false;
     }
-    let [nx, ny] = world_mercator(lat_deg.to_radians(), lng_deg.to_radians());
+    let [nx, ny] = world_mercator(lat.to_radians(), lng.to_radians());
     footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, elev_m))
 }
 
-/// Transforms a 3D point by a column-major 4×4 matrix.
+#[inline]
 pub fn transform_point(m: &Mat4, p: [f64; 3]) -> [f64; 3] {
     [
         m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
@@ -159,11 +488,324 @@ pub fn transform_point(m: &Mat4, p: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// Transforms a 3D direction (no translation) by a column-major 4×4 matrix.
+#[inline]
 pub fn transform_dir(m: &Mat4, d: [f64; 3]) -> [f64; 3] {
     [
         m[0] * d[0] + m[4] * d[1] + m[8] * d[2],
         m[1] * d[0] + m[5] * d[1] + m[9] * d[2],
         m[2] * d[0] + m[6] * d[1] + m[10] * d[2],
     ]
+}
+
+/// Point-to-segment distance in 2D Euclidean space (e.g. device pixels).
+pub fn point_to_segment_distance_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len2 = abx * abx + aby * aby;
+    if len2 <= 1e-8 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len2).clamp(0.0, 1.0);
+    let qx = a[0] + abx * t;
+    let qy = a[1] + aby * t;
+    (p[0] - qx).hypot(p[1] - qy)
+}
+
+/// Even-odd ray-casting point-in-polygon ring test (`ring` in `[x, y]` or `[lng, lat]`).
+pub fn point_in_ring(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let xi = ring[i][0];
+        let yi = ring[i][1];
+        let xj = ring[j][0];
+        let yj = ring[j][1];
+        let intersects = ((yi > p[1]) != (yj > p[1])) && (p[0] < (xj - xi) * (p[1] - yi) / ((yj - yi) + 1e-18) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Unified Flat + Globe/Unroll projection snapshot shared by 2D overlays, pins, raster tiles,
+/// MVT routes, and `MapEngine::project_coordinate*` / `unproject_point`.
+#[derive(Debug, Clone, Copy)]
+pub struct SurfaceProjection {
+    pub presentation: Presentation,
+    pub cpu_projection_view: Mat4,
+    pub eye: [f64; 3],
+    pub draw_width: u32,
+    pub draw_height: u32,
+    pub pixels_per_point: f64,
+    pub relief: EndureReliefFrame,
+    pub globe_constants: GlobeFrameConstants,
+}
+
+impl SurfaceProjection {
+    pub fn from_frame(
+        presentation: Presentation,
+        camera: &CameraFrame,
+        draw_width: u32,
+        draw_height: u32,
+        pixels_per_point: f64,
+        relief: EndureReliefFrame,
+    ) -> Self {
+        let globe_constants = GlobeFrameConstants::new(&presentation.globe, &camera.projection_view);
+        Self {
+            presentation,
+            cpu_projection_view: camera.projection_view,
+            eye: camera.eye,
+            draw_width: draw_width.max(1),
+            draw_height: draw_height.max(1),
+            pixels_per_point: pixels_per_point.max(0.1),
+            relief,
+            globe_constants,
+        }
+    }
+
+    pub fn world_units_per_point(&self) -> f64 {
+        let zoom = self.presentation.camera_state.zoom;
+        let lat_rad = latitude_from_normalized_world_y(self.presentation.camera_state.center_world_mercator[1]);
+        let meters_per_world_unit = 1.0 / world_units_per_meter(lat_rad, self.presentation.flat.render_map_size).max(1e-12);
+        let meters_per_point = (EARTH_CIRCUMFERENCE_METERS * lat_rad.cos().max(0.05)) / (512.0 * 2.0_f64.powf(zoom));
+        meters_per_point / meters_per_world_unit.max(1e-12)
+    }
+
+    pub fn world_units_per_meter_at(&self, lat_deg: f64) -> f64 {
+        let limit = max_mercator_latitude();
+        let lat_rad = lat_deg.to_radians().clamp(-limit, limit);
+        match self.presentation.surface_mode {
+            SurfaceMode::Flat => world_units_per_meter(lat_rad, self.presentation.flat.render_map_size),
+            SurfaceMode::Spherical => {
+                let sphere_u = (2.0 * PI * self.presentation.globe.radius) / EARTH_CIRCUMFERENCE_METERS;
+                let flat_u = world_units_per_meter(lat_rad, self.globe_constants.map_size);
+                let t = self.presentation.globe.transition.clamp(0.0, 1.0);
+                sphere_u * (1.0 - t) + flat_u * t
+            }
+        }
+    }
+
+    pub fn geo_to_world(&self, lng_deg: f64, lat_deg: f64, elev_m: f64) -> Option<[f64; 3]> {
+        match self.presentation.surface_mode {
+            SurfaceMode::Flat => Some(geo_to_flat_world_relief(lng_deg, lat_deg, elev_m, &self.presentation.flat, self.relief).0),
+            SurfaceMode::Spherical => {
+                let unit_dir = earth_direction(lat_deg, lng_deg);
+                let sphere_world = transform_point(&self.globe_constants.sphere_world, unit_dir);
+                let t = self.presentation.globe.transition;
+                let radius = self.presentation.globe.radius;
+                let (mut world, visible) = if t <= 1e-9 {
+                    let horizon = map_geo::unroll::horizon_alpha(sphere_world, self.eye, 0.0, radius);
+                    (sphere_world, horizon > 0.02)
+                } else {
+                    let limit = max_mercator_latitude();
+                    let lat_rad = lat_deg.to_radians().clamp(-limit, limit);
+                    let lon_rad = lng_deg.to_radians();
+                    let [nx, _] = world_mercator(lat_rad, lon_rad);
+                    let merc_y = y_mercator_normalized(lat_rad);
+                    let map_size = self.globe_constants.map_size;
+                    let half = map_size * 0.5;
+                    let pan_offset = self.presentation.globe.pan_x * half - half;
+                    let flat_x = wrap_signed(nx * map_size + pan_offset, map_size);
+                    let flat_y = (merc_y - self.globe_constants.pan_mercator_y) * half;
+                    let clearance = map_geo::unroll::cut_clearance(sphere_world, [flat_x, flat_y], t, radius);
+                    let w = map_geo::unroll::world_position(sphere_world, [flat_x, flat_y], t, radius);
+                    let horizon = map_geo::unroll::horizon_alpha(w, self.eye, t, radius);
+                    (w, clearance >= 0.0 && horizon > 0.02)
+                };
+                if !visible {
+                    return None;
+                }
+                if elev_m.abs() > 1e-9 {
+                    let u = self.world_units_per_meter_at(lat_deg);
+                    let lift = elev_m * u;
+                    let r = &self.globe_constants.rotation;
+                    let rotated_up = [
+                        r[0] * unit_dir[0] + r[1] * unit_dir[1] + r[2] * unit_dir[2],
+                        r[4] * unit_dir[0] + r[5] * unit_dir[1] + r[6] * unit_dir[2],
+                        r[8] * unit_dir[0] + r[9] * unit_dir[1] + r[10] * unit_dir[2],
+                    ];
+                    let tc = t.clamp(0.0, 1.0);
+                    let up_raw = [rotated_up[0] * (1.0 - tc), rotated_up[1] * (1.0 - tc), rotated_up[2] * (1.0 - tc) + tc];
+                    let ulen = (up_raw[0] * up_raw[0] + up_raw[1] * up_raw[1] + up_raw[2] * up_raw[2]).sqrt();
+                    let up = if ulen > 1e-12 { [up_raw[0] / ulen, up_raw[1] / ulen, up_raw[2] / ulen] } else { [0.0, 0.0, 1.0] };
+                    world[0] += up[0] * lift;
+                    world[1] += up[1] * lift;
+                    world[2] += up[2] * lift;
+                }
+                Some(world)
+            }
+        }
+    }
+
+    pub fn geo_to_world_unchecked(&self, lng_deg: f64, lat_deg: f64, elev_m: f64) -> [f64; 3] {
+        match self.presentation.surface_mode {
+            SurfaceMode::Flat => geo_to_flat_world_relief(lng_deg, lat_deg, elev_m, &self.presentation.flat, self.relief).0,
+            SurfaceMode::Spherical => {
+                let unit_dir = earth_direction(lat_deg, lng_deg);
+                let sphere_world = transform_point(&self.globe_constants.sphere_world, unit_dir);
+                let t = self.presentation.globe.transition;
+                let radius = self.presentation.globe.radius;
+                let mut world = if t <= 1e-9 {
+                    sphere_world
+                } else {
+                    let limit = max_mercator_latitude();
+                    let lat_rad = lat_deg.to_radians().clamp(-limit, limit);
+                    let lon_rad = lng_deg.to_radians();
+                    let [nx, _] = world_mercator(lat_rad, lon_rad);
+                    let merc_y = y_mercator_normalized(lat_rad);
+                    let map_size = self.globe_constants.map_size;
+                    let half = map_size * 0.5;
+                    let pan_offset = self.presentation.globe.pan_x * half - half;
+                    let flat_x = wrap_signed(nx * map_size + pan_offset, map_size);
+                    let flat_y = (merc_y - self.globe_constants.pan_mercator_y) * half;
+                    map_geo::unroll::world_position(sphere_world, [flat_x, flat_y], t, radius)
+                };
+                if elev_m.abs() > 1e-6 {
+                    let u = self.world_units_per_meter_at(lat_deg);
+                    world[2] += elev_m * u;
+                }
+                world
+            }
+        }
+    }
+
+    pub fn world_to_screen(&self, world: [f64; 3]) -> Option<[f32; 2]> {
+        let m = &self.cpu_projection_view;
+        let cx = m[0] * world[0] + m[4] * world[1] + m[8] * world[2] + m[12];
+        let cy = m[1] * world[0] + m[5] * world[1] + m[9] * world[2] + m[13];
+        let cw = m[3] * world[0] + m[7] * world[1] + m[11] * world[2] + m[15];
+        if cw <= 1e-9 || !cw.is_finite() {
+            return None;
+        }
+        let ndc_x = cx / cw;
+        let ndc_y = cy / cw;
+        if !ndc_x.is_finite() || !ndc_y.is_finite() {
+            return None;
+        }
+        let sx = ((ndc_x + 1.0) * 0.5 * f64::from(self.draw_width)) as f32;
+        let sy = ((1.0 - ndc_y) * 0.5 * f64::from(self.draw_height)) as f32;
+        Some([sx, sy])
+    }
+
+    pub fn project_coordinate_above_ground(&self, lng_deg: f64, lat_deg: f64, ground_elevation_m: Option<f64>, altitude_meters: f64) -> Option<[f32; 2]> {
+        let world = match self.presentation.surface_mode {
+            SurfaceMode::Flat => {
+                let (mut pos, local_u) = geo_to_flat_world_relief(lng_deg, lat_deg, ground_elevation_m.unwrap_or(self.relief.datum_metres), &self.presentation.flat, self.relief);
+                if !self.relief.is_active {
+                    pos[2] = 0.0;
+                }
+                pos[2] += altitude_meters * local_u;
+                pos
+            }
+            SurfaceMode::Spherical => self.geo_to_world(lng_deg, lat_deg, altitude_meters)?,
+        };
+        self.world_to_screen(world)
+    }
+
+    pub fn project_coordinate(&self, lng_deg: f64, lat_deg: f64) -> Option<[f32; 2]> {
+        self.project_coordinate_above_ground(lng_deg, lat_deg, None, 0.0)
+    }
+
+    fn globe_flat_xy_to_geo(&self, xy: [f64; 2]) -> [f64; 2] {
+        let map_size = self.globe_constants.map_size.max(1e-12);
+        let half = map_size * 0.5;
+        let nx = wrap_normalized_world_x((xy[0] + half - self.presentation.globe.pan_x * half) / map_size);
+        let merc_y = xy[1] / half + self.globe_constants.pan_mercator_y;
+        let norm_y = ((1.0 - merc_y) * 0.5).clamp(0.0, 1.0);
+        [longitude_from_normalized_world_x(nx).to_degrees(), latitude_from_normalized_world_y(norm_y).to_degrees()]
+    }
+
+    pub fn unproject_point(&self, screen_x: f32, screen_y: f32) -> Option<[f64; 2]> {
+        let (origin, dir) = unproject_screen_ray(screen_x, screen_y, self.draw_width, self.draw_height, &self.cpu_projection_view, self.eye)?;
+        match self.presentation.surface_mode {
+            SurfaceMode::Flat => {
+                if dir[2].abs() < 1e-12 {
+                    return None;
+                }
+                let t = -origin[2] / dir[2];
+                if !t.is_finite() || t <= 0.0 {
+                    return None;
+                }
+                let (lng, lat) = flat_world_to_geo([origin[0] + dir[0] * t, origin[1] + dir[1] * t], &self.presentation.flat);
+                Some([lng, lat])
+            }
+            SurfaceMode::Spherical => {
+                let transition = self.presentation.globe.transition;
+                let radius = self.presentation.globe.radius;
+                let curvature = (1.0 - transition) / radius.max(1e-6);
+                if curvature <= 1e-9 {
+                    if dir[2].abs() < 1e-12 {
+                        return None;
+                    }
+                    let t = -origin[2] / dir[2];
+                    if !t.is_finite() || t <= 0.0 {
+                        return None;
+                    }
+                    return Some(self.globe_flat_xy_to_geo([origin[0] + dir[0] * t, origin[1] + dir[1] * t]));
+                }
+                let r_eff = 1.0 / curvature;
+                let oc = [origin[0], origin[1], origin[2] + r_eff];
+                let b = oc[0] * dir[0] + oc[1] * dir[1] + oc[2] * dir[2];
+                let c = oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2] - r_eff * r_eff;
+                let disc = b * b - c;
+                if disc < 0.0 {
+                    return None;
+                }
+                let sqrt_d = disc.sqrt();
+                let mut t = -b - sqrt_d;
+                if t <= 0.0 {
+                    t = -b + sqrt_d;
+                }
+                if t <= 0.0 || !t.is_finite() {
+                    return None;
+                }
+                let p = [origin[0] + dir[0] * t, origin[1] + dir[1] * t, origin[2] + dir[2] * t];
+                if transition <= 1e-6 {
+                    let v = [p[0] / radius, p[1] / radius, (p[2] + radius) / radius];
+                    let r = &self.globe_constants.rotation;
+                    let ex = r[0] * v[0] + r[4] * v[1] + r[8] * v[2];
+                    let ey = r[1] * v[0] + r[5] * v[1] + r[9] * v[2];
+                    let ez = r[2] * v[0] + r[6] * v[1] + r[10] * v[2];
+                    let lat_deg = ey.clamp(-1.0, 1.0).asin().to_degrees();
+                    let lng_deg = ex.atan2(ez).to_degrees();
+                    return Some([lng_deg, lat_deg]);
+                }
+                let rho = p[0].hypot(p[1]);
+                let angle = rho.atan2(p[2] + r_eff);
+                let arc = angle * r_eff;
+                let chart = if rho > 1e-9 { [p[0] / rho * arc, p[1] / rho * arc] } else { [0.0, 0.0] };
+                let [mut lng, mut lat] = self.globe_flat_xy_to_geo(chart);
+                let eps = 1e-4;
+                for _ in 0..4 {
+                    let w0 = self.geo_to_world_unchecked(lng, lat, 0.0);
+                    let w_lng = self.geo_to_world_unchecked(lng + eps, lat, 0.0);
+                    let w_lat = self.geo_to_world_unchecked(lng, (lat + eps).clamp(-85.0, 85.0), 0.0);
+                    let j00 = (w_lng[0] - w0[0]) / eps;
+                    let j10 = (w_lng[1] - w0[1]) / eps;
+                    let j01 = (w_lat[0] - w0[0]) / eps;
+                    let j11 = (w_lat[1] - w0[1]) / eps;
+                    let det = j00 * j11 - j01 * j10;
+                    if det.abs() < 1e-12 {
+                        break;
+                    }
+                    let rx = p[0] - w0[0];
+                    let ry = p[1] - w0[1];
+                    let dlng = (j11 * rx - j01 * ry) / det;
+                    let dlat = (-j10 * rx + j00 * ry) / det;
+                    lng = ((lng + dlng + 540.0) % 360.0) - 180.0;
+                    lat = (lat + dlat).clamp(-85.05112878, 85.05112878);
+                    if dlng.hypot(dlat) < 1e-6 {
+                        break;
+                    }
+                }
+                Some([lng, lat])
+            }
+        }
+    }
 }

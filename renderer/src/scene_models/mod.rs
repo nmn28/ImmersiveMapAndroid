@@ -14,9 +14,12 @@
 //! has a model.
 
 pub mod asset;
+pub mod glb;
 pub mod math;
 pub mod meshes;
+pub mod meshopt;
 pub mod presentation;
+pub mod skinned;
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -27,6 +30,7 @@ use map_camera::SurfaceMode;
 use map_geo::matrix::{self, Mat4};
 
 pub use asset::{DiskFiles, ModelFiles};
+pub use skinned::{SceneModelLocalBounds, SkinnedSceneModelsSubsystem};
 use math::{Anchor, Bounds, SurfaceConstants, Volume};
 use meshes::{GpuMesh, MeshStore, VERTEX_STRIDE};
 pub use presentation::{PathAnimation, PathResult, SceneModel};

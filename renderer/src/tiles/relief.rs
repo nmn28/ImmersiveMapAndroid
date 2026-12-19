@@ -180,15 +180,42 @@ impl TileRelief {
         self.lift_values = [frame.world_units_per_metre as f32, frame.datum_metres as f32, frame.strength as f32, 0.0];
     }
 
-    /// The frame's relief into the table the labels read (`GroundHeights`),
-    /// once it is settled: its datum and rise, the terrain tiles in when
+    /// The frame's relief into the table the labels & Endure read (`GroundHeights`),
+    /// once it is settled: its datum and rise, the terrain tiles in (with GPU textures) when
     /// they changed, and the grid the roads' names are cut at.
     pub fn share_heights(&self, heights: &mut GroundHeights) {
         let frame = self.runtime.frame();
         let store = self.runtime.store();
         let values = GroundHeightsFrame { is_active: frame.is_active, datum_metres: frame.datum_metres, world_units_per_metre: frame.world_units_per_metre, strength: frame.strength };
-        heights.settle(values, store.version(), || Box::new(store.tiles().map(|(at, tile)| (at, tile.id(), tile.revision(), tile.size(), tile.shared_halves()))));
+        heights.settle_with_textures(values, store.version(), || Box::new(store.tiles().map(|(at, tile)| (at, tile.id(), tile.revision(), tile.size(), tile.shared_halves(), Some(tile.texture().image.clone())))));
         heights.set_path_cells(frame.from_tile_zoom, |zoom| self.grid_cells(zoom));
+    }
+
+    /// Bilinearly samples terrain elevation in metres directly from the resident terrain store.
+    pub fn elevation(&self, lng_deg: f64, lat_deg: f64) -> Option<f64> {
+        let limit = map_geo::projection::max_mercator_latitude();
+        let lat_rad = lat_deg.to_radians().clamp(-limit, limit);
+        let lon_rad = lng_deg.to_radians();
+        let [nx, ny] = map_geo::projection::world_mercator(lat_rad, lon_rad);
+        let store = self.runtime.store();
+        let mut best: Option<(i32, f64)> = None;
+        for (at, tile) in store.tiles() {
+            if best.is_some_and(|(bz, _)| at.z <= bz) {
+                continue;
+            }
+            let n = f64::from(1u32 << at.z.clamp(0, 20));
+            let fx = nx * n;
+            let fy = ny * n;
+            let tx = fx.floor() as i32;
+            let ty = fy.floor() as i32;
+            if tx == at.x && ty == at.y {
+                let u = (fx - f64::from(tx)).clamp(0.0, 1.0);
+                let v = (fy - f64::from(ty)).clamp(0.0, 1.0);
+                let h = crate::relief::store::ground_relief_tile::metres_at_texture_uv(tile.halves(), tile.size(), u, v);
+                best = Some((at.z, h));
+            }
+        }
+        best.map(|(_, h)| h)
     }
 
     /// The lowest and the highest the buildings of a tile's lifts stand at
@@ -219,6 +246,11 @@ impl TileRelief {
     /// Whether the relief rises or collapses: frames keep coming until it stands or lies flat.
     pub fn is_transitioning(&self) -> bool {
         self.runtime.state.is_transitioning()
+    }
+
+    /// Monotonically increasing revision of resident ground relief tiles.
+    pub fn revision(&self) -> u64 {
+        self.runtime.store().version()
     }
 
     /// Whether terrain is on its way: the host draws again when it lands.

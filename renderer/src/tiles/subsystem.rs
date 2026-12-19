@@ -1141,6 +1141,25 @@ impl FlatTilesSubsystem {
         relief.share_heights(&mut self.ground.lock().expect("the ground heights"));
     }
 
+    /// Monotonically increasing revision of resident ground relief tiles (0 when relief is off).
+    pub fn relief_revision(&self) -> u64 {
+        self.relief.as_ref().map_or(0, TileRelief::revision)
+    }
+
+    /// Bilinearly samples terrain elevation in metres at `(lng_deg, lat_deg)` from the finest
+    /// resident ground relief tile, or `None` if no terrain tile covers the point.
+    pub fn elevation(&self, lng_deg: f64, lat_deg: f64) -> Option<f64> {
+        self.relief.as_ref().and_then(|r| r.elevation(lng_deg, lat_deg)).or_else(|| self.ground.lock().ok()?.elevation(lng_deg, lat_deg))
+    }
+
+    /// Replaces the vector tile loader at runtime (e.g. via `MapEngine::set_tile_addresses`),
+    /// clearing resident tiles so they reload from the new source.
+    pub fn set_loader(&mut self, loader: TileLoader) {
+        self.loader = loader;
+        self.resident.clear();
+        self.retry.reset();
+    }
+
     /// The table the frame's relief is shared into, `None` without the relief.
     pub fn ground_heights(&self) -> Option<&crate::relief::lifts::SharedGroundHeights> {
         self.relief.as_ref().map(|_| &self.ground)
@@ -1708,8 +1727,8 @@ impl FlatTilesSubsystem {
         // The models and Endure procedural tiles updated before the tiles: the buildings they stand in for go from the same frame.
         {
             let drawn_models = self.drawn_models.lock().expect("the drawn models");
-            let procedural_covered = &self.replaced_buildings.lock().expect("the replaced buildings").procedural_covered_tiles;
-            self.hidden_buildings.update(&drawn_models, procedural_covered);
+            let replaced = self.replaced_buildings.lock().expect("the replaced buildings");
+            self.hidden_buildings.update(&drawn_models, &replaced);
         }
         let camera_raises = context.planning_zoom >= self.extrusion.buildings_minimum_zoom;
         let coarsest = coarsest_raised_zoom(self.extrusion.buildings_minimum_zoom);
