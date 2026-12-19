@@ -85,6 +85,8 @@ const WINDOW_BYTES: usize = 112;
 /// What a frame's shadows are resolved from.
 pub struct ShadowInput<'a> {
     pub shadows: &'a ShadowSettings,
+    /// Additional multiplier applied to `shadows.strength` (e.g. `(1.0 - night)` when Endure is active).
+    pub strength_scale: f64,
     /// The direction toward the sun (`scene.light.direction`).
     pub light_direction: [f32; 3],
     pub surface: SurfaceMode,
@@ -284,7 +286,7 @@ impl FitInputs {
     /// with the shadows off or of no strength at the zoom, or under a sun too low.
     fn new(input: &ShadowInput) -> Option<FitInputs> {
         let shadows = input.shadows;
-        let strength = shadows.strength.value_f64(input.zoom).clamp(0.0, 1.0);
+        let strength = (shadows.strength.value_f64(input.zoom) * input.strength_scale).clamp(0.0, 1.0);
         // Not a number counts as none.
         if input.surface != SurfaceMode::Flat || !shadows.is_enabled || strength <= 0.0 || strength.is_nan() {
             return None;
@@ -567,7 +569,7 @@ mod tests {
     }
 
     fn input<'a>(shadows: &'a ShadowSettings, light: [f32; 3], eye: [f64; 3], surface: SurfaceMode, zoom: f64) -> ShadowInput<'a> {
-        ShadowInput { shadows, light_direction: light, surface, projection_view: projection_view(eye), eye, center_world_mercator: [0.5, 0.5], flat_render_pan: [0.312, -0.144], render_map_size: MAP_SIZE, zoom, ground_heights: None }
+        ShadowInput { shadows, strength_scale: 1.0, light_direction: light, surface, projection_view: projection_view(eye), eye, center_world_mercator: [0.5, 0.5], flat_render_pan: [0.312, -0.144], render_map_size: MAP_SIZE, zoom, ground_heights: None }
     }
 
     fn project(m: &Mat4, point: [f64; 3]) -> [f64; 3] {

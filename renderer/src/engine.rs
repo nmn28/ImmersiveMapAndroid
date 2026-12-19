@@ -1314,14 +1314,23 @@ impl MapEngine {
     }
 
     /// Sets lighting, atmosphere, night/dusk, snow/wetness, fog, and highlight state for Endure buildings & archive models.
+    /// Matches Core `MapEngine::set_endure_environment` by also syncing `scene.light.direction`, sky/horizon, and ground fog.
     pub fn set_endure_environment(&mut self, config: EndureEnvironmentConfig) {
         self.endure_env = config;
         if let Some(tiles) = &mut self.model_tiles {
-            tiles.set_night_factor(config.night);
+            tiles.set_night_factor(config.night.clamp(0.0, 1.0));
         }
         if let Some(endure) = &mut self.endure {
             endure.set_environment(config);
         }
+        let mut scene = self.scene.clone();
+        scene.light.direction = config.sun_dir;
+        scene.fog.is_enabled = true;
+        scene.fog.sky_color = map_style::support::RgbCurve::constant(config.sky_color);
+        scene.fog.horizon_color = map_style::support::RgbCurve::constant(config.horizon_color);
+        scene.ground_fog.color = Some(map_style::support::RgbCurve::constant(config.fog_color));
+        scene.ground_fog.is_enabled = config.fog_far_m > config.fog_near_m;
+        self.set_scene_settings(scene);
         self.sync_endure_post();
     }
 
@@ -2856,8 +2865,15 @@ impl MapEngine {
         // A handle of its own, beside the output the frame is drawn with.
         let scene_depth = self.output.world_depth().clone();
         // The light's windows, before the subsystems say what casts into them.
+        // Match Core `shadow_strength = 0.36 * (1.0 - night)` so nighttime Endure scenes cast no daytime sun shadows.
+        let shadow_strength_scale = if self.endure.is_some() {
+            f64::from((1.0 - self.endure_env.night).clamp(0.0, 1.0))
+        } else {
+            1.0
+        };
         let shadows = self.shadow_windows.resolve(&ShadowInput {
             shadows: &self.scene.shadows,
+            strength_scale: shadow_strength_scale,
             light_direction: self.scene.light.direction,
             surface: view.presentation.surface_mode,
             projection_view: view.camera.projection_view,
