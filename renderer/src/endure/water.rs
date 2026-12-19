@@ -100,6 +100,7 @@ struct GroundWaterTile {
     cpu_vertices: Vec<f32>,
     cpu_indices: Vec<u32>,
     local_aabb: Option<([f32; 3], [f32; 3])>,
+    has_animated_water: bool,
     byte_size: u64,
 }
 
@@ -206,6 +207,9 @@ impl EndureWaterRenderer {
         .map_err(|e| e.to_string())?;
 
         let local_aabb = compute_vertex_aabb(vertices, ENDURE_WATER_VERTEX_FLOATS);
+        let has_animated_water = vertices
+            .chunks_exact(ENDURE_WATER_VERTEX_FLOATS)
+            .any(|v| matches!((v[9].max(0.0) + 0.5) as u32, 16 | 17 | 39 | 40 | 41));
         let byte_size = v_bytes.len() as u64 + i_bytes.len() as u64 + ENDURE_BUILDING_TILE_BYTES + ENDURE_SURFACE_RELIEF_UNIFORM_BYTES;
         self.tiles.insert(
             key.clone(),
@@ -224,6 +228,7 @@ impl EndureWaterRenderer {
                 cpu_vertices: vertices.to_vec(),
                 cpu_indices: indices.to_vec(),
                 local_aabb,
+                has_animated_water,
                 byte_size,
             },
         );
@@ -236,6 +241,10 @@ impl EndureWaterRenderer {
 
     pub fn has_tiles(&self) -> bool {
         !self.tiles.is_empty()
+    }
+
+    pub fn has_animated_water(&self) -> bool {
+        self.tiles.values().any(|t| t.has_animated_water)
     }
 
     pub fn tile_count(&self) -> usize {

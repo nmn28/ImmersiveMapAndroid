@@ -817,7 +817,7 @@ impl EndureWorldSubsystem {
     }
 
     pub fn has_ambient_animation(&self) -> bool {
-        self.water.has_tiles()
+        self.water.has_animated_water()
             || self.weather.has_ambient_animation()
             || self.kits.has_wind_sway()
             || self.overlays.has_ambient_animation()
