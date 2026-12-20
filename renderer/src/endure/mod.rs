@@ -192,4 +192,42 @@ mod tests {
         assert_eq!(resolve_procedural_span_osm_id(&spans, 99, 0.77, [0.0, 0.0]), Some(104599984));
         assert_eq!(resolve_procedural_span_osm_id(&spans, 99, 0.0, [60.0, 70.0]), Some(104599984));
     }
+
+    #[test]
+    fn prop_density_share_and_prefix_thinning_match_all_four_tiers() {
+        use super::geometry::{prop_density_share, prop_thinned_count, resolve_prop_max_distance_m};
+
+        // Small scatter (<= 160m): z15.2..16.8 -> 0.30..1.0
+        assert_eq!(prop_density_share(120.0, 15.19), 0.0);
+        assert!((prop_density_share(120.0, 15.2) - 0.30).abs() < 1e-5);
+        assert!((prop_density_share(160.0, 16.0) - 0.65).abs() < 1e-5);
+        assert!((prop_density_share(160.0, 16.8) - 1.0).abs() < 1e-5);
+
+        // Medium props (160..=320m): z14.5..16.2 -> 0.35..1.0
+        assert_eq!(prop_density_share(240.0, 14.49), 0.0);
+        assert!((prop_density_share(240.0, 14.5) - 0.35).abs() < 1e-5);
+        assert!((prop_density_share(320.0, 16.2) - 1.0).abs() < 1e-5);
+
+        // Trees / large props (320..=700m): z13.5..15.5 -> 0.40..1.0
+        assert_eq!(prop_density_share(600.0, 13.49), 0.0);
+        assert!((prop_density_share(600.0, 13.5) - 0.40).abs() < 1e-5);
+        assert!((prop_density_share(600.0, 14.5) - 0.70).abs() < 1e-5);
+        assert!((prop_density_share(700.0, 15.5) - 1.0).abs() < 1e-5);
+
+        // Landmarks (> 700m): never thinned
+        assert_eq!(prop_density_share(4500.0, 8.0), 1.0);
+        assert_eq!(prop_density_share(701.0, 11.0), 1.0);
+
+        // Priority prefix slicing
+        assert_eq!(prop_thinned_count(100, 0.0), 0);
+        assert_eq!(prop_thinned_count(100, 0.30), 30);
+        assert_eq!(prop_thinned_count(10, 0.35), 4);
+        assert_eq!(prop_thinned_count(1, 0.30), 1);
+        assert_eq!(prop_thinned_count(100, 1.0), 100);
+
+        // Effective max distance fallback
+        assert_eq!(resolve_prop_max_distance_m(&EndureInstanceInput::default()), 600.0);
+        assert_eq!(resolve_prop_max_distance_m(&EndureInstanceInput { flags: super::types::ENDURE_FLAG_LANDMARK, ..Default::default() }), 4500.0);
+        assert_eq!(resolve_prop_max_distance_m(&EndureInstanceInput { max_distance_m: 140.0, ..Default::default() }), 140.0);
+    }
 }

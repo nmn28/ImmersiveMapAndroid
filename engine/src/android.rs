@@ -1029,6 +1029,7 @@ impl From<FfiEndureInstance> for EndureInstanceInput {
             pick_id: v.pick_id,
             relative_to_ground: v.relative_to_ground,
             clamp_sea_level: v.clamp_sea_level,
+            max_distance_m: 0.0,
         }
     }
 }

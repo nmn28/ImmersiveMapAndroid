@@ -24,6 +24,7 @@ use map_geo::matrix::{self, Mat4};
 use map_geo::projection::world_mercator;
 
 use crate::frame::FrameContext;
+use crate::scene_models::math::Volume;
 use crate::tiles::buildings::{STANDING_DEPTH, STANDING_STENCIL};
 use crate::tiles::hidden_buildings::ArchiveModelFootprint;
 use crate::tiles::pipelines::stencil;
@@ -33,9 +34,10 @@ use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, PipelineDescription, Resource, Sampler, VulkanError};
 
 use super::geometry::{
-    EndureReliefFrame, compute_vertex_aabb, flat_world_to_geo, instance_world_matrix_with_ground,
-    kit_density_share, kit_thinned_count, mercator_tile_size_meters, parse_endure_tile_key,
-    tile_local_model_matrix, transform_dir, transform_point,
+    EndureReliefFrame, compute_vertex_aabb, flat_world_to_geo, geo_to_flat_world_relief,
+    instance_world_matrix_with_ground, kit_density_share, kit_thinned_count,
+    mercator_tile_size_meters, parse_endure_tile_key, prop_density_share, prop_thinned_count,
+    resolve_prop_max_distance_m, tile_local_model_matrix, transform_dir, transform_point,
 };
 use super::immkit::{IMMKIT_CODEC_RAW, ImmKitContents, decode_immkit_v2_chunk, validate_immkit_v2_raw_payload};
 use super::picking::ray_aabb_intersect;
@@ -52,7 +54,6 @@ const KIT_TILES_SHADER: &str = "endure/endure-kit-tiles.wgsl";
 const PROPS_SHADER: &str = "endure/endure-kits.wgsl";
 const KIT_TILE_AABB_PAD_METRES: f32 = 40.0;
 const STANDARD_PROP_CULL_METRES: f64 = 600.0;
-const LANDMARK_PROP_CULL_METRES: f64 = 4500.0;
 
 fn pack_kit_camera(projection_view: &[f32; 16], eye: [f64; 3], meters_per_unit: f32, light_pv: &Mat4) -> [u8; ENDURE_KIT_CAMERA_BYTES as usize] {
     let mut floats = [0.0f32; 36];
@@ -174,7 +175,60 @@ struct InstancedBatch {
     instance_group: Group,
     capacity: usize,
     active_count: u32,
+    max_draw_distance_m: f64,
+    center_lng: f64,
+    center_lat: f64,
+    center_elev_m: f64,
+    bounding_radius_m: f64,
+    half_elev_span_m: f64,
+    has_relative_to_ground: bool,
     byte_size: u64,
+}
+
+fn compute_batch_bounds(instances: &[EndureInstanceInput], mesh_radius_m: f64) -> (f64, f64, f64, f64, f64, f64, bool) {
+    let mut min_lng = f64::INFINITY;
+    let mut max_lng = f64::NEG_INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut min_elev = f64::INFINITY;
+    let mut max_elev = f64::NEG_INFINITY;
+    let mut max_scale = 1.0_f64;
+    let mut max_draw_distance_m = 0.0_f64;
+    let mut has_relative_to_ground = false;
+
+    for inst in instances {
+        min_lng = min_lng.min(inst.lng);
+        max_lng = max_lng.max(inst.lng);
+        min_lat = min_lat.min(inst.lat);
+        max_lat = max_lat.max(inst.lat);
+        let e = f64::from(inst.elev_m);
+        min_elev = min_elev.min(e);
+        max_elev = max_elev.max(e);
+        let s = f64::from(inst.scale_xyz[0].abs().max(inst.scale_xyz[1].abs()).max(inst.scale_xyz[2].abs()));
+        max_scale = max_scale.max(s);
+        max_draw_distance_m = max_draw_distance_m.max(resolve_prop_max_distance_m(inst));
+        if inst.relative_to_ground {
+            has_relative_to_ground = true;
+        }
+    }
+
+    if !min_lng.is_finite() {
+        return (0.0, 0.0, 0.0, 0.0, 0.0, STANDARD_PROP_CULL_METRES, false);
+    }
+    let center_lng = 0.5 * (min_lng + max_lng);
+    let center_lat = 0.5 * (min_lat + max_lat);
+    let center_elev_m = 0.5 * (min_elev + max_elev);
+    let pad_m = (mesh_radius_m * max_scale).max(25.0);
+    let half_elev_span_m = 0.5 * (max_elev - min_elev) + pad_m;
+    let bounding_radius_m = if (max_lng - min_lng) > 180.0 {
+        f64::INFINITY
+    } else {
+        let cos_lat = center_lat.to_radians().cos().abs().max(0.05);
+        let half_e_m = 0.5 * (max_lng - min_lng) * 111_320.0 * cos_lat;
+        let half_n_m = 0.5 * (max_lat - min_lat) * 111_320.0;
+        half_e_m.hypot(half_n_m) * 1.02 + pad_m
+    };
+    (center_lng, center_lat, center_elev_m, bounding_radius_m, half_elev_span_m, max_draw_distance_m, has_relative_to_ground)
 }
 
 pub struct KitSubsystemStats {
@@ -824,6 +878,15 @@ impl EndureKitsRenderer {
         let byte_size = capacity as u64 * ENDURE_INSTANCE_BYTES;
         let instance_buffer = Buffer::per_frame(&self.device, &format!("endure prop batch {batch_key}"), vk::BufferUsageFlags::STORAGE_BUFFER, byte_size).map_err(|e| e.to_string())?;
         let instance_group = Group::new(&self.prop_instances_layout, "endure prop batch", &[Resource::Buffer(&instance_buffer)]).map_err(|e| e.to_string())?;
+        let mesh_radius_m = self.instanced_meshes.get(&asset_id).map_or(8.0, |m| {
+            let (mn, mx) = m.local_aabb;
+            let rx = f64::from(mn[0].abs().max(mx[0].abs()));
+            let ry = f64::from(mn[1].abs().max(mx[1].abs()));
+            let rz = f64::from(mn[2].abs().max(mx[2].abs()));
+            (rx * rx + ry * ry + rz * rz).sqrt()
+        });
+        let (center_lng, center_lat, center_elev_m, bounding_radius_m, half_elev_span_m, max_draw_distance_m, has_relative_to_ground) =
+            compute_batch_bounds(&instances, mesh_radius_m);
         let cached_ground_m = vec![None; instances.len()];
         self.instanced_batches.insert(
             batch_key,
@@ -835,6 +898,13 @@ impl EndureKitsRenderer {
                 instance_group,
                 capacity,
                 active_count: 0,
+                max_draw_distance_m,
+                center_lng,
+                center_lat,
+                center_elev_m,
+                bounding_radius_m,
+                half_elev_span_m,
+                has_relative_to_ground,
                 byte_size,
             },
         );
@@ -1000,16 +1070,54 @@ impl EndureKitsRenderer {
             }
         }
 
-        // 2. Update instanced environmental props (filtering against footprints + distance culling).
+        // 2. Update instanced environmental props:
+        //    - Zoom prefix-thinning by max_draw_distance_m tier (priority-ordered blue-noise prefix slice)
+        //    - Fast per-tile bounding-sphere distance & frustum early-out (skips distant/off-screen tiles in O(1))
+        //    - Filtering against archive model footprints + per-instance distance culling
+        //    - 1 GPU instanced draw call per model per tile
+        let view_frustum = Volume::new(&context.view.camera.projection_view);
+        let shadow_frustums = [
+            context.shadows.map(|s| Volume::new(&s.near.light_projection_view)),
+            context.shadows.and_then(|s| s.far.as_ref().map(|f| Volume::new(&f.light_projection_view))),
+        ];
         let mut total_props = 0u32;
         for (batch_key, batch) in &mut self.instanced_batches {
             if !self.instanced_meshes.contains_key(&batch.asset_id) {
                 batch.active_count = 0;
                 continue;
             }
+            let share = prop_density_share(batch.max_draw_distance_m, context.planning_zoom);
+            let prefix_len = prop_thinned_count(batch.inputs.len(), share);
+            if prefix_len == 0 {
+                batch.active_count = 0;
+                continue;
+            }
+            if batch.bounding_radius_m.is_finite() {
+                let (center_w, center_u) = geo_to_flat_world_relief(batch.center_lng, batch.center_lat, batch.center_elev_m, flat, relief);
+                let horiz_dist_m = (center_w[0] - eye[0]).hypot(center_w[1] - eye[1]) / wupm.max(1e-12);
+                if horiz_dist_m - batch.bounding_radius_m > batch.max_draw_distance_m {
+                    batch.active_count = 0;
+                    continue;
+                }
+                let relief_pad_m = if relief.is_active && batch.has_relative_to_ground { 250.0 } else { 0.0 };
+                let frustum_center = if batch.has_relative_to_ground && relief.is_active {
+                    let g0 = f64::from(batch.cached_ground_m.first().copied().flatten().unwrap_or(relief.datum_metres as f32));
+                    let z = (g0 - relief.datum_metres) * relief.rise_per_metre + batch.center_elev_m * center_u;
+                    [center_w[0], center_w[1], z]
+                } else {
+                    center_w
+                };
+                let frustum_radius = (batch.bounding_radius_m + batch.half_elev_span_m + relief_pad_m) * center_u;
+                let in_view = view_frustum.holds_sphere(frustum_center, frustum_radius);
+                let in_shadow = shadow_frustums.iter().flatten().any(|sf| sf.holds_sphere(frustum_center, frustum_radius));
+                if !in_view && !in_shadow {
+                    batch.active_count = 0;
+                    continue;
+                }
+            }
             self.instance_scratch.clear();
             let mut active = 0u32;
-            for (idx, inst) in batch.inputs.iter().enumerate() {
+            for (idx, inst) in batch.inputs[..prefix_len].iter().enumerate() {
                 if !footprints.is_empty() && (inst.flags & ENDURE_FLAG_LANDMARK) == 0 {
                     let [nx, ny] = world_mercator(inst.lat.to_radians(), inst.lng.to_radians());
                     if footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, inst.elev_m)) {
@@ -1022,11 +1130,7 @@ impl EndureKitsRenderer {
                 let dy = pos[1] - eye[1];
                 let dz = pos[2] - eye[2];
                 let dist_m = (dx * dx + dy * dy + dz * dz).sqrt() / wupm.max(1e-12);
-                let max_dist = if (inst.flags & ENDURE_FLAG_LANDMARK) != 0 {
-                    LANDMARK_PROP_CULL_METRES
-                } else {
-                    STANDARD_PROP_CULL_METRES
-                };
+                let max_dist = resolve_prop_max_distance_m(inst);
                 if dist_m > max_dist {
                     continue;
                 }
@@ -1272,16 +1376,22 @@ impl EndureKitsRenderer {
         ray_dir: [f64; 3],
         flat: &FlatRenderState,
         relief: EndureReliefFrame,
+        planning_zoom: f64,
         meters_per_unit: f64,
         footprints: &[ArchiveModelFootprint],
     ) -> Option<(f64, EndurePickResult)> {
         let mut best: Option<(f64, EndurePickResult)> = None;
         for (batch_key, batch) in &self.instanced_batches {
             let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
+            let share = prop_density_share(batch.max_draw_distance_m, planning_zoom);
+            let prefix_len = prop_thinned_count(batch.inputs.len(), share);
+            if prefix_len == 0 {
+                continue;
+            }
             let (lmin, lmax) = mesh.local_aabb;
             let aabb_min = [f64::from(lmin[0]), f64::from(lmin[1]), f64::from(lmin[2])];
             let aabb_max = [f64::from(lmax[0]), f64::from(lmax[1]), f64::from(lmax[2])];
-            for (idx, inst) in batch.inputs.iter().enumerate() {
+            for (idx, inst) in batch.inputs[..prefix_len].iter().enumerate() {
                 if !footprints.is_empty() && (inst.flags & ENDURE_FLAG_LANDMARK) == 0 {
                     let [nx, ny] = world_mercator(inst.lat.to_radians(), inst.lng.to_radians());
                     if footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, inst.elev_m)) {

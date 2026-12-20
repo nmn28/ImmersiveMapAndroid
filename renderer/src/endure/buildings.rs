@@ -984,7 +984,7 @@ impl EndureWorldSubsystem {
 
         // 1. Instanced environmental props.
         let footprints = self.replaced.lock().expect("the replaced buildings").model_footprints.clone();
-        if let Some((t, res)) = self.kits.pick_props(ray_origin, ray_dir, &cam.flat, relief, meters_per_unit, &footprints) {
+        if let Some((t, res)) = self.kits.pick_props(ray_origin, ray_dir, &cam.flat, relief, cam.planning_zoom, meters_per_unit, &footprints) {
             consider_solid(t, res);
         }
 

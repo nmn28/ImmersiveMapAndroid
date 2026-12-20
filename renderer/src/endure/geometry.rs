@@ -22,8 +22,8 @@ use crate::tiles::hidden_buildings::ArchiveModelFootprint;
 
 use super::picking::unproject_screen_ray;
 use super::types::{
-    ENDURE_BUILDING_VERTEX_FLOATS, EndureDrapedRoute, EndureInstanceInput, EndureOverlayVolume,
-    KIT_FULL_DENSITY_ZOOM, KIT_MINIMUM_ZOOM,
+    ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_FLAG_LANDMARK, EndureDrapedRoute, EndureInstanceInput,
+    EndureOverlayVolume, KIT_FULL_DENSITY_ZOOM, KIT_MINIMUM_ZOOM,
 };
 
 /// Active ground-relief scaling state for a single frame.
@@ -147,6 +147,53 @@ pub fn kit_thinned_count(instance_count: u32, share: f32) -> u32 {
         return 0;
     }
     ((instance_count as f32 * share).ceil() as u32).clamp(1, instance_count)
+}
+
+/// Resolves an instanced prop's effective max draw distance in metres (`> 0` explicit,
+/// else `4500.0` for `ENDURE_FLAG_LANDMARK`, else `600.0`).
+pub fn resolve_prop_max_distance_m(inst: &EndureInstanceInput) -> f64 {
+    if inst.max_distance_m > 0.0 && inst.max_distance_m.is_finite() {
+        f64::from(inst.max_distance_m)
+    } else if (inst.flags & ENDURE_FLAG_LANDMARK) != 0 {
+        4500.0
+    } else {
+        600.0
+    }
+}
+
+/// Computes the zoom prefix-thinning density share in `[0.0, 1.0]` for an instanced prop
+/// batch from its `max_draw_distance_m` tier (matching Core/Web/Swift `instance_ranges` semantics):
+/// - Small ground scatter (`<= 160 m`): `z15.2..16.8` linearly ramps `0.30 -> 1.0` (`0` below `15.2`)
+/// - Medium props (`160..=320 m`): `z14.5..16.2` linearly ramps `0.35 -> 1.0` (`0` below `14.5`)
+/// - Trees / large props (`320..=700 m`): `z13.5..15.5` linearly ramps `0.40 -> 1.0` (`0` below `13.5`)
+/// - Landmarks (`> 700 m`): `1.0` at all zooms (never thinned).
+pub fn prop_density_share(max_draw_distance_m: f64, zoom: f64) -> f32 {
+    if max_draw_distance_m > 700.0 {
+        return 1.0;
+    }
+    let (min_zoom, full_zoom, min_share) = if max_draw_distance_m <= 160.0 {
+        (15.2, 16.8, 0.30)
+    } else if max_draw_distance_m <= 320.0 {
+        (14.5, 16.2, 0.35)
+    } else {
+        (13.5, 15.5, 0.40)
+    };
+    if zoom < min_zoom {
+        return 0.0;
+    }
+    let t = ((zoom - min_zoom) / (full_zoom - min_zoom)).clamp(0.0, 1.0);
+    (min_share + (1.0 - min_share) * t) as f32
+}
+
+/// Prefix-slices a priority-ordered instanced batch (`ceil(count * share).clamp(1, count)`).
+pub fn prop_thinned_count(instance_count: usize, share: f32) -> usize {
+    if instance_count == 0 || share <= 0.0 {
+        return 0;
+    }
+    if share >= 1.0 {
+        return instance_count;
+    }
+    ((instance_count as f64 * f64::from(share) - 1e-5).ceil() as usize).clamp(1, instance_count)
 }
 
 fn rot_z(a: f64) -> Mat4 {

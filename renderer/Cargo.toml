@@ -7,29 +7,29 @@ repository = "https://github.com/artembobkin/ImmersiveMapAndroid"
 description = "The Android renderer: the core's camera, tiles and style drawn with Vulkan on the shaders of map-shaders, the tiles loaded from a PMTiles archive over HTTP or from a file. It runs on the machine it is written on too, off the screen, where its tests are."
 
 [dependencies]
-map-camera = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
-map-frame = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
-map-geo = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
-map-visibility = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
-map-style = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
+map-camera = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
+map-frame = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
+map-geo = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
+map-visibility = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
+map-style = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
 # The .imstyle file the settings are read from, the day and the night among them.
-map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
+map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
 # The shaders, in WGSL, shared with the web.
-map-shaders = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
-pmtiles = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
-tile-parse = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
+map-shaders = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
+pmtiles = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
+tile-parse = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
 # When a tile that failed is asked for again.
-tile-loading = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
+tile-loading = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
 # The terrain tiles' decoder and the half floats the relief's heights are kept as.
-ground-relief = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
+ground-relief = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
 # The glyphs the label atlases carry, which the parse lays labels out in.
-text-layout = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
+text-layout = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
 # The layers of the app's data: GeoJSON read into shapes, the shapes made a mesh, the mesh as a file.
-layer-mesh = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
+layer-mesh = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
 # The pieces of text a host's fonts measure and draw, for the text in every script.
-system-glyphs = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
+system-glyphs = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
 # Vector tile decoder for Endure MVT route overlays & tests.
-mvt = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
+mvt = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
 earcut = "0.4"
 ash = { version = "0.38", default-features = false, features = ["std", "debug", "loaded"] }
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
@@ -43,7 +43,7 @@ ureq = "3"
 # The label images, lossless WebP.
 image-webp = "0.2"
 # The model tiles of the model archive: their layout, and their textures decoded where the GPU reads no ASTC.
-model-tile = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
+model-tile = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
 # The pictures of the scene models' materials.
 png = "0.18"
 zune-jpeg = "0.5"
@@ -51,6 +51,6 @@ log = "0.4"
 
 [dev-dependencies]
 # The overview archive the tests lay into the fixtures' tiles, and the tiles' layers read back.
-map-assets = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1d4a71e2caed871b7271b1a188a969a6255e698d" }
+map-assets = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "466ff2145a3cb8b6dbfc3503f8a45c6fce7a8191" }
 # The terrain images the relief's tests decode, PNG as the core's decoder reads them.
 png = "0.18"

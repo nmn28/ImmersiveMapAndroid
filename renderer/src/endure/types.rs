@@ -243,6 +243,9 @@ pub struct EndureInstanceInput {
     pub relative_to_ground: bool,
     /// When `true` (with `relative_to_ground == true`), clamps sampled terrain height to `>= 0.0 m`.
     pub clamp_sea_level: bool,
+    /// Optional explicit max draw distance in metres (`<= 0.0` defaults to `4500.0` for
+    /// `ENDURE_FLAG_LANDMARK` else `600.0`). Also selects the zoom prefix-thinning LOD tier.
+    pub max_distance_m: f32,
 }
 
 impl Default for EndureInstanceInput {
@@ -260,6 +263,7 @@ impl Default for EndureInstanceInput {
             pick_id: 0,
             relative_to_ground: false,
             clamp_sea_level: false,
+            max_distance_m: 0.0,
         }
     }
 }
