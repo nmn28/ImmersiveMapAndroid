@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use ash::vk;
 use map_frame::buildings::hidden::{copy_indices, index_runs_combined, working_layout};
+use map_frame::planner::T;
 use tile_parse::buildings::packing::IndexRun;
 
 use super::building_tiles::BuildingTile;
@@ -156,6 +157,13 @@ impl ReplacedBuildings {
         is_tile_in_covered_set(&self.procedural_covered_tiles, z, x, y)
     }
 
+    /// Filters `quarters` (`0..4`: 0=NW, 1=NE, 2=SW, 3=SE) removing any quarter whose child tile
+    /// `(z+1, x*2+dx, y*2+dy)` or finer descendant is covered, or returning `0` if `tile` or any
+    /// ancestor (`pz <= tile.z`) is covered.
+    pub fn procedural_uncovered_quarters(&self, tile: T, quarters: u8) -> u8 {
+        procedural_uncovered_quarters(tile, quarters, &self.procedural_covered_tiles)
+    }
+
     /// The ids left out of a map tile of `zoom`, combined with app-hidden OSM IDs.
     pub fn ids(&self, zoom: i32) -> BTreeSet<u64> {
         let mut out = if let Some(exact) = self.by_map_tile_zoom.get(&zoom) {
@@ -202,6 +210,42 @@ fn is_tile_in_covered_set(covered: &BTreeSet<(i32, i32, i32)>, z: i32, x: i32, y
         }
     }
     false
+}
+
+/// Filters a tile's quarter mask (`0..4`: 0=NW, 1=NE, 2=SW, 3=SE) removing any
+/// quarter whose child tile `(z+1, x*2+(q&1), y*2+(q>>1))` or any finer descendant
+/// `(cz > z+1)` of that child is in `covered_tiles`, or returning `0` if `tile` or
+/// any ancestor `(pz <= tile.z)` is covered.
+pub fn procedural_uncovered_quarters(tile: T, quarters: u8, covered_tiles: &BTreeSet<(i32, i32, i32)>) -> u8 {
+    if covered_tiles.is_empty() || quarters == 0 {
+        return quarters;
+    }
+    if is_tile_in_covered_set(covered_tiles, tile.z, tile.x, tile.y) {
+        return 0;
+    }
+    if tile.z < 0 || tile.z >= 30 || tile.x < 0 || tile.y < 0 {
+        return quarters;
+    }
+    let child_z = tile.z + 1;
+    let mut kept = quarters;
+    for q in 0..4usize {
+        if kept & (1 << q) == 0 {
+            continue;
+        }
+        let cx = tile.x * 2 + (q & 1) as i32;
+        let cy = tile.y * 2 + (q >> 1) as i32;
+        let quarter_covered = covered_tiles.contains(&(child_z, cx, cy))
+            || covered_tiles.iter().any(|&(cz, tx, ty)| {
+                cz > child_z && tx >= 0 && ty >= 0 && {
+                    let shift = (cz - child_z) as u32;
+                    shift < 32 && (tx >> shift) == cx && (ty >> shift) == cy
+                }
+            });
+        if quarter_covered {
+            kept &= !(1 << q);
+        }
+    }
+    kept
 }
 
 /// Written by the model tiles & Endure procedural buildings, read by the map's tiles and trees.
@@ -276,6 +320,11 @@ impl HiddenBuildingIndexBuffers {
         }
     }
 
+    /// Filters `quarters` for `tile` against the procedural covered tiles from the last `update`.
+    pub fn procedural_uncovered_quarters(&self, tile: T, quarters: u8) -> u8 {
+        self.replaced.procedural_uncovered_quarters(tile, quarters)
+    }
+
     /// What a tile's buildings draw from, the ones of the last `update`'s models & replaced OSM IDs left out.
     pub fn indices(&mut self, device: &Arc<Device>, tile: &Arc<BuildingTile>) -> HiddenIndices {
         if is_tile_in_covered_set(&self.replaced.procedural_covered_tiles, tile.tile.z, tile.tile.x, tile.tile.y) {
@@ -320,5 +369,39 @@ impl HiddenBuildingIndexBuffers {
                 HiddenIndices::Nothing
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn procedural_uncovered_quarters_suppresses_multi_zoom_descendants() {
+        let mut covered = BTreeSet::new();
+        covered.insert((15, 5269, 12708));
+
+        // Exact tile (15/5269/12708) and finer child (16/10538/25416) are fully suppressed.
+        assert_eq!(procedural_uncovered_quarters(T { z: 15, x: 5269, y: 12708 }, 0b1111, &covered), 0);
+        assert_eq!(procedural_uncovered_quarters(T { z: 16, x: 10538, y: 25416 }, 0b1111, &covered), 0);
+
+        // Parent z=14 tile (14/2634/6354): 5269 = 2634*2 + 1, 12708 = 6354*2 + 0 -> NE quarter (bit 1) cleared.
+        assert_eq!(procedural_uncovered_quarters(T { z: 14, x: 2634, y: 6354 }, 0b1111, &covered), 0b1101);
+        // Preserves pre-existing quarter mask bits on other quarters.
+        assert_eq!(procedural_uncovered_quarters(T { z: 14, x: 2634, y: 6354 }, 0b0011, &covered), 0b0001);
+
+        // Grandparent z=13 tile (13/1317/3177): 2634 = 1317*2 + 0, 6354 = 3177*2 + 0 -> NW quarter (bit 0) cleared.
+        // Unrelated quarters (NE=1, SW=2, SE=3) remain intact.
+        assert_eq!(procedural_uncovered_quarters(T { z: 13, x: 1317, y: 3177 }, 0b1111, &covered), 0b1110);
+
+        // Sibling z=13 tile is completely untouched.
+        assert_eq!(procedural_uncovered_quarters(T { z: 13, x: 1318, y: 3177 }, 0b1111, &covered), 0b1111);
+
+        // Method delegates identically on ReplacedBuildings.
+        let mut rb = ReplacedBuildings::default();
+        rb.set_procedural_covered_tiles(covered);
+        assert_eq!(rb.procedural_uncovered_quarters(T { z: 15, x: 5269, y: 12708 }, 0b1111), 0);
+        assert_eq!(rb.procedural_uncovered_quarters(T { z: 14, x: 2634, y: 6354 }, 0b1111), 0b1101);
+        assert_eq!(rb.procedural_uncovered_quarters(T { z: 13, x: 1317, y: 3177 }, 0b1111), 0b1110);
     }
 }

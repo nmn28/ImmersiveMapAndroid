@@ -50,7 +50,7 @@ pub use types::{
     DEFAULT_KIT_MESH_BUDGET_BYTES, DEFAULT_PRECIP_PARTICLE_COUNT, ENDURE_BUILDING_CAMERA_BYTES,
     ENDURE_BUILDING_RELIEF_UNIFORM_BYTES, ENDURE_BUILDING_TILE_BYTES,
     ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE, ENDURE_ENVIRONMENT_UNIFORM_BYTES,
-    ENDURE_FLAG_HIGHLIGHTED, ENDURE_FLAG_LANDMARK, ENDURE_FLAG_NIGHT_EMISSIVE,
+    ENDURE_FLAG_HIGHLIGHTED, ENDURE_FLAG_LANDMARK, ENDURE_FLAG_MIRRORED, ENDURE_FLAG_NIGHT_LIT,
     ENDURE_FLAG_WIND_ENABLED, ENDURE_INSTANCE_BYTES, ENDURE_KIT_CAMERA_BYTES,
     ENDURE_KIT_TILE_INSTANCE_FLOATS, ENDURE_KIT_TILE_INSTANCE_STRIDE, ENDURE_KIT_TILE_SLOT_BYTES,
     ENDURE_KIT_TILE_VERTEX_FLOATS, ENDURE_KIT_TILE_VERTEX_STRIDE, ENDURE_KIT_VERTEX_FLOATS,
@@ -229,5 +229,22 @@ mod tests {
         assert_eq!(resolve_prop_max_distance_m(&EndureInstanceInput::default()), 600.0);
         assert_eq!(resolve_prop_max_distance_m(&EndureInstanceInput { flags: super::types::ENDURE_FLAG_LANDMARK, ..Default::default() }), 4500.0);
         assert_eq!(resolve_prop_max_distance_m(&EndureInstanceInput { max_distance_m: 140.0, ..Default::default() }), 140.0);
+    }
+
+    #[test]
+    fn endure_instance_flag_bitmasks_match_kits_wgsl() {
+        assert_eq!(ENDURE_FLAG_NIGHT_LIT, 1 << 0);
+        assert_eq!(ENDURE_FLAG_LANDMARK, 1 << 1);
+        assert_eq!(ENDURE_FLAG_MIRRORED, 1 << 2);
+        assert_eq!(ENDURE_FLAG_HIGHLIGHTED, 1 << 3);
+        assert_eq!(ENDURE_FLAG_WIND_ENABLED, 1 << 4);
+
+        // Cross-check directly against endure-kits.wgsl bit checks.
+        let wgsl = map_shaders::module("endure/endure-kits.wgsl").expect("endure-kits.wgsl");
+        assert!(wgsl.contains(&format!("in.flags & {}u", ENDURE_FLAG_NIGHT_LIT)), "nightLit bit mismatch");
+        assert!(wgsl.contains(&format!("in.flags & {}u", ENDURE_FLAG_LANDMARK)), "landmark bit mismatch");
+        assert!(wgsl.contains(&format!("flags & {}u", ENDURE_FLAG_MIRRORED)), "mirrored bit mismatch");
+        assert!(wgsl.contains(&format!("in.flags & {}u", ENDURE_FLAG_HIGHLIGHTED)), "highlighted bit mismatch");
+        assert!(wgsl.contains(&format!("flags & {}u", ENDURE_FLAG_WIND_ENABLED)), "windEnabled bit mismatch");
     }
 }

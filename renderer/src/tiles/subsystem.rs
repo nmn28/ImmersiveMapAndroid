@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ash::vk;
-use map_frame::buildings::coverage::coarsest_raised_zoom;
+use map_frame::buildings::coverage::{BuildingPlacement, coarsest_raised_zoom};
 use map_frame::planner::{self, NoRelief, Placement, PlannerInput, Rules, Slot, T};
 use map_frame::view::View;
 
@@ -1749,15 +1749,22 @@ impl FlatTilesSubsystem {
         for (placement, tile) in &placed {
             let slot = placement.place_in;
             let rise = stands(&slot, tile).then(|| self.rise.height_scale(&slot, context.time_seconds));
-            // The roofs' labels stand on every quarter the tile draws, in view or not.
-            roofs.coverage.add(placement, tile.id, &tile.roofs, rise.unwrap_or(0.0) as f32);
-            (tile.id, placement.quarters, rise.unwrap_or(0.0).to_bits()).hash(&mut signature);
+            // Suppress quarters covered by Endure procedural buildings at this zoom or any descendant zoom.
+            let uncovered_quarters = self.hidden_buildings.procedural_uncovered_quarters(slot.tile, placement.quarters);
+            if uncovered_quarters == 0 {
+                self.stats.hidden_building_tiles += 1;
+                continue;
+            }
             // Without the buildings a drawn model stands in for (`hidden_buildings`).
             let indices = self.hidden_buildings.indices(&self.device, tile);
-            self.stats.hidden_building_tiles += usize::from(!matches!(indices, HiddenIndices::Whole));
+            self.stats.hidden_building_tiles += usize::from(!matches!(indices, HiddenIndices::Whole) || uncovered_quarters != placement.quarters);
             if matches!(indices, HiddenIndices::Nothing) {
                 continue;
             }
+            // The roofs' labels stand on every uncovered quarter the tile draws, in view or not.
+            let effective_placement = BuildingPlacement { place_in: slot, quarters: uncovered_quarters };
+            roofs.coverage.add(&effective_placement, tile.id, &tile.roofs, rise.unwrap_or(0.0) as f32);
+            (tile.id, uncovered_quarters, rise.unwrap_or(0.0).to_bits()).hash(&mut signature);
             let displacement = if on_terrain { building_displacement(placements, slot) } else { None };
             let lifts = match (displacement, &mut self.relief) {
                 (Some(displacement), Some(tiles)) => tiles.building_lifts(tile.id, slot.tile, displacement, &tile.anchors),
@@ -1766,13 +1773,13 @@ impl FlatTilesSubsystem {
             let [ox, oy, size] = flat.tile_origin_and_size(slot.tile.x, slot.tile.y, slot.tile.z, slot.wrap);
             // On the relief the buildings stand between their lowest and their highest lift.
             let heights = lifts.and_then(|key| self.relief.as_ref()?.lift_span(&key)).map_or([0.0, ceiling], |[low, high]| [low.min(0.0), high.max(0.0) + ceiling]);
-            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, heights, placement.quarters, tile.by_quarters());
+            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, heights, uncovered_quarters, tile.by_quarters());
             let height_scale = rise.unwrap_or(0.0).max(buildings::FLAT_HEIGHT_SCALE);
             let place = self.drawn_buildings.len();
             self.drawn_buildings.push(DrawnBuildings { tile: tile.clone(), indices });
             // Out of view it may still cast into it.
             if rise.is_some() {
-                self.caster_sources.push(CasterSource { buildings: place, wrap: slot.wrap, square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, quarters: placement.quarters, lifts, heights });
+                self.caster_sources.push(CasterSource { buildings: place, wrap: slot.wrap, square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, quarters: uncovered_quarters, lifts, heights });
             }
             if quarters == 0 {
                 continue;

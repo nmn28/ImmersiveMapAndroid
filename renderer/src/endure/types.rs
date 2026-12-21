@@ -59,10 +59,11 @@ pub const ENDURE_OVERLAY_CAMERA_BYTES: u64 = 96;
 pub const ENDURE_POST_UNIFORM_BYTES: u64 = 48;
 
 /// Instance flags for `EndureInstanceInput::flags` (bitmask matching `endure-kits.wgsl`).
-pub const ENDURE_FLAG_WIND_ENABLED: u32 = 1 << 0;
+pub const ENDURE_FLAG_NIGHT_LIT: u32 = 1 << 0;
 pub const ENDURE_FLAG_LANDMARK: u32 = 1 << 1;
-pub const ENDURE_FLAG_HIGHLIGHTED: u32 = 1 << 2;
-pub const ENDURE_FLAG_NIGHT_EMISSIVE: u32 = 1 << 3;
+pub const ENDURE_FLAG_MIRRORED: u32 = 1 << 2;
+pub const ENDURE_FLAG_HIGHLIGHTED: u32 = 1 << 3;
+pub const ENDURE_FLAG_WIND_ENABLED: u32 = 1 << 4;
 
 /// Coarsest camera zoom at which pack-building kit tiles draw & pick (matches Core & Swift).
 pub const KIT_MINIMUM_ZOOM: f64 = 14.5;

@@ -551,7 +551,7 @@ impl EndureKitsRenderer {
 
     pub fn set_kit_mesh_budget_bytes(&mut self, budget_bytes: u64) {
         self.kit_mesh_budget_bytes = budget_bytes;
-        self.evict_kit_modules_to_budget();
+        self.evict_kit_modules_to_budget(None);
     }
 
     pub fn register_kit_module(
@@ -602,6 +602,7 @@ impl EndureKitsRenderer {
         )
         .map_err(|e| e.to_string())?;
         self.kit_module_clock += 1;
+        let protect_key = module_key.clone();
         self.kit_modules.insert(
             module_key,
             KitModuleMesh {
@@ -614,7 +615,7 @@ impl EndureKitsRenderer {
                 last_used_frame: self.kit_module_clock,
             },
         );
-        self.evict_kit_modules_to_budget();
+        self.evict_kit_modules_to_budget(Some(&protect_key));
         Ok(())
     }
 
@@ -675,24 +676,17 @@ impl EndureKitsRenderer {
         )
     }
 
-    fn evict_kit_modules_to_budget(&mut self) {
-        if self.kit_mesh_budget_bytes == 0 {
-            return;
-        }
-        let mut total: u64 = self.kit_modules.values().map(|m| m.byte_size).sum();
-        while total > self.kit_mesh_budget_bytes {
-            let victim = self
-                .kit_modules
-                .iter()
-                .filter(|(k, _)| self.kit_module_refcounts.get(*k).copied().unwrap_or(0) == 0 && !self.kit_modules_drawn_this_frame.contains(*k))
-                .min_by_key(|(_, m)| m.last_used_frame)
-                .map(|(k, _)| k.clone());
-            let Some(victim) = victim else { break };
-            if let Some(removed) = self.kit_modules.remove(&victim) {
-                total = total.saturating_sub(removed.byte_size);
-                self.kit_module_evictions_total = self.kit_module_evictions_total.saturating_add(1);
-            }
-        }
+    fn evict_kit_modules_to_budget(&mut self, protect_key: Option<&str>) {
+        let evicted = evict_lru_entries(
+            &mut self.kit_modules,
+            &self.kit_module_refcounts,
+            &self.kit_modules_drawn_this_frame,
+            self.kit_mesh_budget_bytes,
+            protect_key,
+            |m| m.byte_size,
+            |m| m.last_used_frame,
+        );
+        self.kit_module_evictions_total = self.kit_module_evictions_total.saturating_add(evicted);
     }
 
     fn adjust_module_refcounts(&mut self, ranges: &[KitTileRange], delta: i32) {
@@ -800,14 +794,14 @@ impl EndureKitsRenderer {
                 byte_size,
             },
         );
-        self.evict_kit_modules_to_budget();
+        self.evict_kit_modules_to_budget(None);
         Ok(())
     }
 
     pub fn remove_kit_tile_instances(&mut self, tile_key: &str) -> bool {
         if let Some(old) = self.kit_tiles.remove(tile_key) {
             self.adjust_module_refcounts(&old.ranges, -1);
-            self.evict_kit_modules_to_budget();
+            self.evict_kit_modules_to_budget(None);
             true
         } else {
             false
@@ -819,7 +813,7 @@ impl EndureKitsRenderer {
         self.kit_module_refcounts.clear();
         self.kit_tile_draws.clear();
         self.kit_drawn_instances_last_frame = 0;
-        self.evict_kit_modules_to_budget();
+        self.evict_kit_modules_to_budget(None);
     }
 
     pub fn kit_drawn_instances_last_frame(&self) -> u32 {
@@ -1497,5 +1491,99 @@ impl EndureKitsRenderer {
             }
         }
         best
+    }
+}
+
+/// Evicts unreferenced, undrawn LRU entries until total bytes fit within `budget_bytes`,
+/// never evicting `protect_key` (e.g. a freshly uploaded `refcount == 0` module).
+fn evict_lru_entries<T>(
+    modules: &mut HashMap<String, T>,
+    refcounts: &HashMap<String, u32>,
+    drawn_this_frame: &HashSet<String>,
+    budget_bytes: u64,
+    protect_key: Option<&str>,
+    byte_size: impl Fn(&T) -> u64,
+    last_used_frame: impl Fn(&T) -> u64,
+) -> u64 {
+    if budget_bytes == 0 {
+        return 0;
+    }
+    let mut total: u64 = modules.values().map(&byte_size).sum();
+    let mut evicted = 0u64;
+    while total > budget_bytes {
+        let victim = modules
+            .iter()
+            .filter(|(k, _)| {
+                refcounts.get(*k).copied().unwrap_or(0) == 0
+                    && !drawn_this_frame.contains(*k)
+                    && protect_key.is_none_or(|p| p != k.as_str())
+            })
+            .min_by_key(|(k, m)| (last_used_frame(m), k.as_str()))
+            .map(|(k, _)| k.clone());
+        let Some(victim) = victim else { break };
+        if let Some(removed) = modules.remove(&victim) {
+            total = total.saturating_sub(byte_size(&removed));
+            evicted = evicted.saturating_add(1);
+        }
+    }
+    evicted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyModule {
+        byte_size: u64,
+        last_used_frame: u64,
+    }
+
+    #[test]
+    fn protect_key_survives_over_budget_eviction_when_pinned_modules_fill_budget() {
+        let mib = 1024 * 1024;
+        let budget = 48 * mib;
+        let mut modules = HashMap::new();
+        // Pinned modules already consume >= 48 MiB.
+        modules.insert("pack/pinned_a".to_string(), DummyModule { byte_size: 24 * mib, last_used_frame: 1 });
+        modules.insert("pack/pinned_b".to_string(), DummyModule { byte_size: 24 * mib, last_used_frame: 2 });
+        // Older unreferenced module (eligible for eviction).
+        modules.insert("pack/stale_unpinned".to_string(), DummyModule { byte_size: 4 * mib, last_used_frame: 3 });
+        // Freshly uploaded module (refcount == 0, not yet referenced by a tile).
+        modules.insert("pack/fresh_upload".to_string(), DummyModule { byte_size: 2 * mib, last_used_frame: 10 });
+
+        let mut refcounts = HashMap::new();
+        refcounts.insert("pack/pinned_a".to_string(), 1);
+        refcounts.insert("pack/pinned_b".to_string(), 2);
+        let drawn = HashSet::new();
+
+        // With protect_key = Some("pack/fresh_upload"), the stale unpinned module is evicted,
+        // while pinned modules and the freshly uploaded module survive even though total (50 MiB) > 48 MiB.
+        let evicted = evict_lru_entries(
+            &mut modules,
+            &refcounts,
+            &drawn,
+            budget,
+            Some("pack/fresh_upload"),
+            |m| m.byte_size,
+            |m| m.last_used_frame,
+        );
+        assert_eq!(evicted, 1);
+        assert!(!modules.contains_key("pack/stale_unpinned"));
+        assert!(modules.contains_key("pack/fresh_upload"), "newly uploaded module must survive eviction");
+        assert!(modules.contains_key("pack/pinned_a"));
+        assert!(modules.contains_key("pack/pinned_b"));
+
+        // Without protect_key, an unreferenced module over budget is evicted.
+        let evicted_unprotected = evict_lru_entries(
+            &mut modules,
+            &refcounts,
+            &drawn,
+            budget,
+            None,
+            |m| m.byte_size,
+            |m| m.last_used_frame,
+        );
+        assert_eq!(evicted_unprotected, 1);
+        assert!(!modules.contains_key("pack/fresh_upload"));
     }
 }
