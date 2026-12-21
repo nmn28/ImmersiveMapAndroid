@@ -26,12 +26,17 @@ pub mod weather;
 
 pub use buildings::EndureWorldSubsystem;
 pub use geometry::{
-    EndureReliefFrame, SurfaceProjection, build_cloud_dome_mesh, build_draped_route_mesh,
-    build_overlay_volume_mesh, compute_vertex_aabb, flat_world_to_geo, geo_to_flat_world,
-    geo_to_flat_world_relief, instance_world_matrix_with_ground,
-    is_prop_suppressed_by_model_footprints, kit_density_share, kit_thinned_count,
-    mercator_tile_size_meters, parse_endure_tile_key, point_in_ring, point_to_segment_distance_2d,
-    tile_local_model_matrix, tile_uv_to_geo, validate_procedural_building_buffer,
+    EndureReliefFrame, SharedPropTexKey, SurfaceProjection, TILE_PROP_FULL_DENSITY_ZOOM,
+    TILE_PROP_GROUND_SCATTER_MIN_ZOOM, TILE_PROP_MAXIMUM_PER_TILE, TILE_PROP_MINIMUM_ZOOM,
+    TILE_PROP_NEAR_DETAIL_ZOOM, build_cloud_dome_mesh, build_draped_route_mesh,
+    build_overlay_volume_mesh, compute_rgba_content_key, compute_vertex_aabb, flat_world_to_geo,
+    geo_to_flat_world, geo_to_flat_world_relief, instance_tile_local_matrix,
+    instance_world_matrix_with_ground, is_prop_suppressed_by_model_footprints, kit_density_share,
+    kit_thinned_count, mercator_tile_size_meters, parse_endure_tile_key, parse_tile_prop_key,
+    partition_and_sort_tile_quarters, point_in_ring, point_to_segment_distance_2d, tile_center_geo,
+    tile_local_model_matrix, tile_prop_density_share, tile_prop_detail_level, tile_prop_quarter,
+    tile_prop_quarter_drawn_count, tile_uv_to_geo, tree_instance_priority, tree_priority_hash,
+    validate_procedural_building_buffer,
 };
 pub use immkit::{
     IMMKIT_CODEC_DEFLATE_RAW, IMMKIT_CODEC_RAW, ImmKitContents, ImmKitModuleEntry,
@@ -246,5 +251,100 @@ mod tests {
         assert!(wgsl.contains(&format!("flags & {}u", ENDURE_FLAG_MIRRORED)), "mirrored bit mismatch");
         assert!(wgsl.contains(&format!("in.flags & {}u", ENDURE_FLAG_HIGHLIGHTED)), "highlighted bit mismatch");
         assert!(wgsl.contains(&format!("flags & {}u", ENDURE_FLAG_WIND_ENABLED)), "windEnabled bit mismatch");
+    }
+
+    #[test]
+    fn step2b_upstream_tree_quarter_runs_share_lod_dedup_and_tile_local_matrix() {
+        assert_eq!(TILE_PROP_MINIMUM_ZOOM, 14.0);
+        assert_eq!(TILE_PROP_FULL_DENSITY_ZOOM, 18.2);
+        assert_eq!(TILE_PROP_NEAR_DETAIL_ZOOM, 16.5);
+        assert_eq!(TILE_PROP_MAXIMUM_PER_TILE, 4000);
+
+        assert_eq!(tile_prop_density_share(250.0, 13.99), 0.0);
+        let share_159 = tile_prop_density_share(250.0, 15.9);
+        let share_161 = tile_prop_density_share(250.0, 16.1);
+        let share_162 = tile_prop_density_share(250.0, 16.2);
+        let share_172 = tile_prop_density_share(250.0, 17.2);
+        let share_182 = tile_prop_density_share(250.0, 18.2);
+        assert!((share_159 - 2f32.powf(15.9 - 18.2)).abs() < 1e-5);
+        assert!((share_161 - 2f32.powf(16.1 - 18.2)).abs() < 1e-5);
+        assert!((share_162 - 0.25).abs() < 1e-5);
+        assert!((share_172 - 0.5).abs() < 1e-5);
+        assert_eq!(share_182, 1.0);
+        assert!(share_161 > share_159 && (share_161 - share_159) < 0.12);
+
+        assert_eq!(tile_prop_detail_level(16.49), 1);
+        assert_eq!(tile_prop_detail_level(16.5), 0);
+        assert_eq!(tile_prop_quarter_drawn_count(100, share_162), 25);
+        assert_eq!(tile_prop_quarter_drawn_count(100, share_172), 50);
+        assert_eq!(tile_prop_quarter_drawn_count(100, 0.001), 1);
+        assert_eq!(tile_prop_quarter_drawn_count(0, 1.0), 0);
+
+        assert_eq!(parse_tile_prop_key("tile_props:15/5268/12708:oak"), Some((15, 5268, 12708)));
+        assert_eq!(parse_tile_prop_key("london_trees"), None);
+
+        // Quarter partition + priority sort + maximumPerTile=4000 cap
+        let tile = (15, 5268, 12708);
+        let (tile_lat, tile_lng) = tile_center_geo(tile.0, tile.1, tile.2);
+        let raw: Vec<EndureInstanceInput> = (0..4400u64)
+            .map(|i| {
+                let qx = if (i & 1) == 0 { -0.0004 } else { 0.0004 };
+                let qy = if (i & 2) == 0 { 0.0004 } else { -0.0004 };
+                EndureInstanceInput {
+                    lng: tile_lng + qx + ((i / 4) as f64) * 1e-7,
+                    lat: tile_lat + qy + ((i / 4) as f64) * 1e-7,
+                    max_distance_m: 250.0,
+                    pick_id: i + 1,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let (sorted, starts) = partition_and_sort_tile_quarters(tile, raw, TILE_PROP_MAXIMUM_PER_TILE);
+        assert_eq!(sorted.len(), 4000);
+        assert_eq!(starts[4], 4000);
+        for q in 0..4 {
+            let slice = &sorted[starts[q]..starts[q + 1]];
+            assert_eq!(slice.len(), 1000);
+            for pair in slice.windows(2) {
+                let k0 = (tree_instance_priority(pair[0].lng, pair[0].lat), pair[0].pick_id);
+                let k1 = (tree_instance_priority(pair[1].lng, pair[1].lat), pair[1].pick_id);
+                assert!(k0 <= k1);
+            }
+        }
+
+        // Content-hash palette dedup: 48 meshes sharing 2 palettes produce exactly 2 distinct keys
+        let pal_a = vec![120u8; 16 * 16 * 4];
+        let pal_b = vec![200u8; 16 * 16 * 4];
+        let mut unique_keys = std::collections::HashSet::new();
+        for i in 0..48 {
+            let pal = if i % 2 == 0 { &pal_a } else { &pal_b };
+            unique_keys.insert(compute_rgba_content_key(pal, 16, 16));
+        }
+        assert_eq!(unique_keys.len(), 2, "48 meshes sharing 2 palettes must deduplicate to 2 keys");
+
+        // Tile-local matrix composed with tile_local_model_matrix matches world matrix identically across pan!
+        let inst = EndureInstanceInput {
+            lng: tile_lng + 0.0003,
+            lat: tile_lat - 0.0002,
+            elev_m: 1.5,
+            yaw_rad: 0.7,
+            scale_xyz: [1.2, 1.2, 1.4],
+            ..Default::default()
+        };
+        let local_m = instance_tile_local_matrix(&inst, tile_lat, tile_lng, None, 0.0);
+        for pan_x in [-0.25, 0.0, 0.37] {
+            let flat = map_geo::FlatRenderState { pan: [pan_x, -0.15], render_map_size: 4096.0 };
+            let (t_tile, _, _) = tile_local_model_matrix(tile_lat, tile_lng, &flat);
+            let composed = map_geo::matrix::multiply(&t_tile, &local_m);
+            let (world_m, _, _) = instance_world_matrix_with_ground(&inst, None, &flat, EndureReliefFrame::default());
+            for i in 0..16 {
+                assert!(
+                    (composed[i] - world_m[i]).abs() < 1e-4,
+                    "composed[{i}]={} != world[{i}]={} at pan_x={pan_x}",
+                    composed[i],
+                    world_m[i]
+                );
+            }
+        }
     }
 }

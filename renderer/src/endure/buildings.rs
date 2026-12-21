@@ -343,6 +343,7 @@ pub struct EndureWorldSubsystem {
     building_textures_bytes: u64,
     env: EndureEnvironmentConfig,
     building_tiles: HashMap<String, ProceduralBuildingTile>,
+    proc_buildings_version: u64,
     kit_pick_tiles: HashMap<String, KitPickTile>,
     explicit_procedural_covered: BTreeSet<(i32, i32, i32)>,
     lru_clock: u64,
@@ -427,6 +428,7 @@ impl EndureWorldSubsystem {
             building_textures_bytes: pal_b + fac_b,
             env: EndureEnvironmentConfig::default(),
             building_tiles: HashMap::new(),
+            proc_buildings_version: 0,
             kit_pick_tiles: HashMap::new(),
             explicit_procedural_covered: BTreeSet::new(),
             lru_clock: 0,
@@ -580,6 +582,7 @@ impl EndureWorldSubsystem {
             },
         );
         self.evict_lru(&key, byte_budget_bytes as u64);
+        self.proc_buildings_version = self.proc_buildings_version.wrapping_add(1);
         self.sync_procedural_covered_tiles();
         Ok(())
     }
@@ -587,6 +590,7 @@ impl EndureWorldSubsystem {
     pub fn remove_procedural_building_tile(&mut self, key: &str) -> bool {
         let removed = self.building_tiles.remove(key).is_some();
         if removed {
+            self.proc_buildings_version = self.proc_buildings_version.wrapping_add(1);
             self.sync_procedural_covered_tiles();
         }
         removed
@@ -699,6 +703,18 @@ impl EndureWorldSubsystem {
 
     pub fn drawn_prop_count(&self) -> u32 {
         self.kits.drawn_prop_count()
+    }
+
+    pub fn drawn_instanced_triangle_count(&self) -> u64 {
+        self.kits.drawn_instanced_triangle_count()
+    }
+
+    pub fn instanced_batch_rebuilds_total(&self) -> u64 {
+        self.kits.instanced_batch_rebuilds_total()
+    }
+
+    pub fn shared_instanced_texture_count(&self) -> u32 {
+        self.kits.shared_instanced_texture_count()
     }
 
     // ---- Run 2 Water delegation ----
@@ -1311,16 +1327,12 @@ impl RenderSubsystem for EndureWorldSubsystem {
             RenderLayer::ShadowCasters,
             RenderLayer::FarShadowCasters,
             RenderLayer::BuildingExtrusion,
-            RenderLayer::SceneModels,
             RenderLayer::AppLayers,
             RenderLayer::Pins,
         ]
     }
 
     fn contribute_availability(&self, availability: &mut RenderPassAvailability) {
-        if self.has_flat_frame && self.kits.has_any_world_draws() {
-            availability.scene_models_enabled = true;
-        }
         if (self.has_flat_frame && (self.water.has_tiles() || self.weather.has_ambient_animation())) || self.overlays.has_app_layers() {
             availability.app_layers_enabled = true;
         }
@@ -1437,7 +1449,26 @@ impl RenderSubsystem for EndureWorldSubsystem {
             let rb = self.replaced.lock().expect("the replaced buildings");
             (rb.model_footprints.clone(), rb.footprints_version)
         };
-        self.kits.update(context, frame, flat, wupm, meters_per_unit, relief, &footprints, footprints_version, &mut caster_hashes, &mut has_casters)?;
+        let proc_spans: Vec<(Option<T>, f64, f64, &[EndureKitBuildingPickSpan])> = self
+            .building_tiles
+            .values()
+            .filter(|t| !t.building_spans.is_empty())
+            .map(|t| (t.parsed_tile, t.tile_lat, t.tile_lng, t.building_spans.as_slice()))
+            .collect();
+        self.kits.update(
+            context,
+            frame,
+            flat,
+            wupm,
+            meters_per_unit,
+            relief,
+            &footprints,
+            footprints_version,
+            &proc_spans,
+            self.proc_buildings_version,
+            &mut caster_hashes,
+            &mut has_casters,
+        )?;
 
         // 3. Ground water & pool coping tiles.
         self.water.update(context, frame, flat, meters_per_unit)?;
@@ -1453,8 +1484,10 @@ impl RenderSubsystem for EndureWorldSubsystem {
 
     fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, _context: &FrameContext) {
         match layer {
-            RenderLayer::BuildingExtrusion if self.has_flat_frame => self.encode_world(pass),
-            RenderLayer::SceneModels if self.has_flat_frame => self.kits.encode_world(pass),
+            RenderLayer::BuildingExtrusion if self.has_flat_frame => {
+                self.encode_world(pass);
+                self.kits.encode_world(pass);
+            }
             RenderLayer::AppLayers => {
                 if self.has_flat_frame {
                     self.water.encode(pass);

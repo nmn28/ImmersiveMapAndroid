@@ -196,6 +196,243 @@ pub fn prop_thinned_count(instance_count: usize, share: f32) -> usize {
     ((instance_count as f64 * f64::from(share) - 1e-5).ceil() as usize).clamp(1, instance_count)
 }
 
+/// Upstream `TreeSettings` defaults (`ImmersiveMap` / `ImmersiveMapWeb` / `ImmersiveMapCore` / `ImmersiveMapAndroid`).
+pub const TILE_PROP_MINIMUM_ZOOM: f64 = 14.0;
+pub const TILE_PROP_GROUND_SCATTER_MIN_ZOOM: f64 = 15.2;
+pub const TILE_PROP_FULL_DENSITY_ZOOM: f64 = 18.2;
+pub const TILE_PROP_NEAR_DETAIL_ZOOM: f64 = 16.5;
+pub const TILE_PROP_MAXIMUM_PER_TILE: usize = 4000;
+
+/// Exact upstream `tile-parse/src/trees/scatter.rs::hash(cell_x, cell_y, salt)`.
+pub fn tree_priority_hash(x: u32, y: u32, salt: u32) -> u32 {
+    let mut h = x.wrapping_mul(0x8DA6_B343);
+    h ^= y.wrapping_mul(0xD816_3841);
+    h ^= salt.wrapping_mul(0xCB1A_B31F);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^= h >> 16;
+    h
+}
+
+/// Deterministic priority key from quantized Web Mercator `(lng, lat)` at LATTICE_ZOOM=16, TILE_EXTENT=4096.
+pub fn tree_instance_priority(lng: f64, lat: f64) -> (u32, u32, u32) {
+    const LATTICE_SCALE: f64 = 4096.0 * 65536.0;
+    const MAPPED_SALT: u32 = 0x7EE5_0001;
+    let limit = max_mercator_latitude();
+    let [nx, ny] = world_mercator(lat.to_radians().clamp(-limit, limit), lng.to_radians());
+    let cx = (nx * LATTICE_SCALE).floor() as i64 as u32;
+    let cy = (ny * LATTICE_SCALE).floor() as i64 as u32;
+    let h = tree_priority_hash(cx, cy, MAPPED_SALT);
+    let prio = tree_priority_hash(h, 0x9E37_79B9, MAPPED_SALT);
+    (prio, cx, cy)
+}
+
+/// Parses `z/x/y` tile coordinates from any `:`-separated segment of `batch_key`.
+pub fn parse_tile_prop_key(batch_key: &str) -> Option<(i32, i32, i32)> {
+    for part in batch_key.split(':') {
+        let trimmed = part.trim();
+        let mut segs = trimmed.split('/');
+        let (Some(zs), Some(xs), Some(ys), None) = (segs.next(), segs.next(), segs.next(), segs.next()) else {
+            continue;
+        };
+        let (Ok(z), Ok(x), Ok(y)) = (zs.parse::<i32>(), xs.parse::<i32>(), ys.parse::<i32>()) else {
+            continue;
+        };
+        if !(0..=22).contains(&z) {
+            continue;
+        }
+        let n = 1i32 << z;
+        if x >= 0 && x < n && y >= 0 && y < n {
+            return Some((z, x, y));
+        }
+    }
+    None
+}
+
+/// Center `(lat_deg, lng_deg)` of slippy-map Mercator tile `(z, x, y)`.
+pub fn tile_center_geo(z: i32, x: i32, y: i32) -> (f64, f64) {
+    let n = f64::from(1u32 << (z.clamp(0, 22) as u32));
+    let nx = (f64::from(x) + 0.5) / n;
+    let ny = (f64::from(y) + 0.5) / n;
+    let lng_deg = longitude_from_normalized_world_x(nx).to_degrees();
+    let lat_deg = latitude_from_normalized_world_y(ny).to_degrees();
+    (lat_deg, lng_deg)
+}
+
+/// Upstream `TileQuarters` quadrant (`0=NW, 1=NE, 2=SW, 3=SE`) relative to tile `(z, x, y)` Mercator midpoint.
+pub fn tile_prop_quarter(z: i32, x: i32, y: i32, lng: f64, lat: f64) -> usize {
+    let n = f64::from(1u32 << (z.clamp(0, 22) as u32));
+    let mid_nx = (f64::from(x) + 0.5) / n;
+    let mid_ny = (f64::from(y) + 0.5) / n;
+    let limit = max_mercator_latitude();
+    let [nx, ny] = world_mercator(lat.to_radians().clamp(-limit, limit), lng.to_radians());
+    let qx = usize::from(nx >= mid_nx);
+    let qy = usize::from(ny >= mid_ny);
+    qx | (qy << 1)
+}
+
+/// Upstream smooth zoom thinning: `share = min(1.0, 2^(zoom - fullDensityZoom))`.
+pub fn tile_prop_density_share(max_draw_distance_m: f64, zoom: f64) -> f32 {
+    if max_draw_distance_m > 700.0 {
+        return 1.0;
+    }
+    let min_zoom = if max_draw_distance_m <= 160.0 {
+        TILE_PROP_GROUND_SCATTER_MIN_ZOOM
+    } else {
+        TILE_PROP_MINIMUM_ZOOM
+    };
+    if zoom < min_zoom {
+        return 0.0;
+    }
+    2.0_f64.powf(zoom - TILE_PROP_FULL_DENSITY_ZOOM).min(1.0) as f32
+}
+
+/// Upstream `TreeDrawer.Item.instanceRanges` per-quarter prefix count:
+/// `min(quarter_len, max(ceil(quarter_len * share), 1))` when `share > 0 && quarter_len > 0`, else `0`.
+pub fn tile_prop_quarter_drawn_count(quarter_len: usize, share: f32) -> usize {
+    if quarter_len == 0 || share <= 0.0 {
+        return 0;
+    }
+    if share >= 1.0 {
+        return quarter_len;
+    }
+    ((quarter_len as f32 * share).ceil() as usize).clamp(1, quarter_len)
+}
+
+/// Upstream `TreeRenderSubsystem`: `detail 0` at `zoom >= 16.5`, `detail 1` below `16.5`.
+pub fn tile_prop_detail_level(zoom: f64) -> u8 {
+    if zoom >= TILE_PROP_NEAR_DETAIL_ZOOM { 0 } else { 1 }
+}
+
+/// Partitions `instances` into 4 geographic quarters (`TileQuarters`), sorts each deterministically
+/// by `scatter.rs::hash` priority, and enforces `cap <= TILE_PROP_MAXIMUM_PER_TILE (4000)`.
+pub fn partition_and_sort_tile_quarters(
+    tile: (i32, i32, i32),
+    instances: Vec<EndureInstanceInput>,
+    cap: usize,
+) -> (Vec<EndureInstanceInput>, [usize; 5]) {
+    let mut quarters: [Vec<(u32, u32, u32, u64, EndureInstanceInput)>; 4] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for inst in instances {
+        let q = tile_prop_quarter(tile.0, tile.1, tile.2, inst.lng, inst.lat);
+        let (prio, cx, cy) = tree_instance_priority(inst.lng, inst.lat);
+        let pid = inst.pick_id;
+        quarters[q].push((prio, cx, cy, pid, inst));
+    }
+    for q in &mut quarters {
+        q.sort_by_key(|&(prio, cx, cy, pid, _)| (prio, cx, cy, pid));
+    }
+    let total: usize = quarters.iter().map(Vec::len).sum();
+    let max_total = cap.min(TILE_PROP_MAXIMUM_PER_TILE);
+    if total > max_total {
+        let mut keep = [0usize; 4];
+        let mut kept = 0usize;
+        for q in 0..4 {
+            let k = (quarters[q].len() * max_total) / total;
+            keep[q] = k;
+            kept += k;
+        }
+        let mut rem = max_total.saturating_sub(kept);
+        for q in 0..4 {
+            if rem == 0 {
+                break;
+            }
+            if keep[q] < quarters[q].len() {
+                keep[q] += 1;
+                rem -= 1;
+            }
+        }
+        for q in 0..4 {
+            quarters[q].truncate(keep[q]);
+        }
+    }
+    let mut flat = Vec::with_capacity(total.min(max_total));
+    let mut starts = [0usize; 5];
+    for q in 0..4 {
+        starts[q] = flat.len();
+        flat.extend(quarters[q].drain(..).map(|(_, _, _, _, inst)| inst));
+    }
+    starts[4] = flat.len();
+    (flat, starts)
+}
+
+/// Camera-independent tile-local Z-up metres model matrix relative to `(tile_lng, tile_lat, 0.0)`.
+pub fn instance_tile_local_matrix(
+    inst: &EndureInstanceInput,
+    tile_lat: f64,
+    tile_lng: f64,
+    ground_m: Option<f32>,
+    relief_strength: f64,
+) -> Mat4 {
+    let limit = max_mercator_latitude();
+    let tile_lat_rad = tile_lat.to_radians().clamp(-limit, limit);
+    let inst_lat_rad = inst.lat.to_radians().clamp(-limit, limit);
+    let [tile_nx, tile_ny] = world_mercator(tile_lat_rad, tile_lng.to_radians());
+    let [inst_nx, inst_ny] = world_mercator(inst_lat_rad, inst.lng.to_radians());
+    let tile_cos = tile_lat_rad.cos().abs().max(1e-6);
+    let inst_cos = inst_lat_rad.cos().abs().max(1e-6);
+    let tile_m_per_norm = EARTH_CIRCUMFERENCE_METERS * tile_cos;
+    let mut dnx = inst_nx - tile_nx;
+    if dnx > 0.5 {
+        dnx -= 1.0;
+    } else if dnx < -0.5 {
+        dnx += 1.0;
+    }
+    let east_m = dnx * tile_m_per_norm;
+    let north_m = (tile_ny - inst_ny) * tile_m_per_norm;
+    let scale_ratio = tile_cos / inst_cos;
+    let local_z_m = if relief_strength > 0.0 && inst.relative_to_ground {
+        let g = f64::from(ground_m.unwrap_or(0.0));
+        let gm = if inst.clamp_sea_level { g.max(0.0) } else { g };
+        gm * relief_strength + f64::from(inst.elev_m) * scale_ratio
+    } else {
+        f64::from(inst.elev_m) * scale_ratio
+    };
+    let sx = f64::from(inst.scale_xyz[0]) * scale_ratio;
+    let sy = f64::from(inst.scale_xyz[1]) * scale_ratio;
+    let sz = f64::from(inst.scale_xyz[2]) * scale_ratio;
+    #[rustfmt::skip]
+    let scale_m: Mat4 = [
+        sx,  0.0, 0.0, 0.0,
+        0.0, sy,  0.0, 0.0,
+        0.0, 0.0, sz,  0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let r = matrix::multiply(
+        &rot_z(f64::from(inst.yaw_rad)),
+        &matrix::multiply(&rot_x(f64::from(inst.pitch_rad)), &rot_y(f64::from(inst.roll_rad))),
+    );
+    let mut m = matrix::multiply(&r, &scale_m);
+    m[12] = east_m;
+    m[13] = north_m;
+    m[14] = local_z_m;
+    m
+}
+
+/// Content-hash deduplication key for shared RGBA palette textures across instanced prop meshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SharedPropTexKey {
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: usize,
+    pub hash: u64,
+}
+
+pub fn compute_rgba_content_key(rgba: &[u8], width: u32, height: u32) -> SharedPropTexKey {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= u64::from(width);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    h ^= u64::from(height);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in rgba {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    SharedPropTexKey { width, height, byte_len: rgba.len(), hash: h }
+}
+
 fn rot_z(a: f64) -> Mat4 {
     let (s, c) = a.sin_cos();
     #[rustfmt::skip]

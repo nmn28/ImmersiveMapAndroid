@@ -1959,6 +1959,21 @@ impl MapEngine {
         self.endure.as_ref().map_or(0, EndureWorldSubsystem::drawn_prop_count)
     }
 
+    /// Number of instanced prop/tree triangles drawn in the last frame (LOD0 vs LOD1 `_lod1`).
+    pub fn endure_drawn_instanced_triangle_count(&self) -> u64 {
+        self.endure.as_ref().map_or(0, EndureWorldSubsystem::drawn_instanced_triangle_count)
+    }
+
+    /// Cumulative static tile-prop quarter buffer builds/rebuilds (0 per-frame rebuilds in steady state).
+    pub fn endure_instanced_batch_rebuilds_total(&self) -> u64 {
+        self.endure.as_ref().map_or(0, EndureWorldSubsystem::instanced_batch_rebuilds_total)
+    }
+
+    /// Number of unique content-hash deduplicated GPU textures shared by registered instanced prop meshes.
+    pub fn endure_shared_instanced_texture_count(&self) -> u32 {
+        self.endure.as_ref().map_or(0, EndureWorldSubsystem::shared_instanced_texture_count)
+    }
+
     /// Returns `true` when ambient animated effects (water, weather, wind sway, routes, location pulse) are active.
     pub fn has_ambient_animation(&self) -> bool {
         self.endure.as_ref().is_some_and(EndureWorldSubsystem::has_ambient_animation)
