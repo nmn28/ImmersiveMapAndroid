@@ -26,18 +26,22 @@ pub mod weather;
 
 pub use buildings::EndureWorldSubsystem;
 pub use geometry::{
-    EndureReliefFrame, SharedPropTexKey, SurfaceProjection, TILE_PROP_FULL_DENSITY_ZOOM,
-    TILE_PROP_GROUND_SCATTER_MIN_ZOOM, TILE_PROP_MAXIMUM_PER_TILE, TILE_PROP_MINIMUM_ZOOM,
-    TILE_PROP_NEAR_DETAIL_ZOOM, build_cloud_dome_mesh, build_draped_route_mesh,
-    build_overlay_volume_mesh, compute_rgba_content_key, compute_vertex_aabb, flat_world_to_geo,
-    geo_to_flat_world, geo_to_flat_world_relief, instance_tile_local_matrix,
-    instance_world_matrix_with_ground, is_prop_suppressed_by_model_footprints, kit_density_share,
-    kit_thinned_count, mercator_tile_size_meters, parse_endure_tile_key, parse_tile_prop_key,
+    ENDURE_TREE_CHM_TILE_THRESHOLD, ENDURE_TREE_SUPPRESSION_MIN_ZOOM,
+    ENDURE_TREE_SUPPRESSION_RADIUS_M, EndureReliefFrame, SharedPropTexKey, SurfaceProjection,
+    TILE_PROP_FULL_DENSITY_ZOOM, TILE_PROP_FULL_DETAIL_ZOOM, TILE_PROP_GROUND_SCATTER_MIN_ZOOM,
+    TILE_PROP_MAXIMUM_PER_TILE, TILE_PROP_MINIMUM_ZOOM, TILE_PROP_NEAR_DETAIL_ZOOM,
+    TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M, build_cloud_dome_mesh, build_draped_route_mesh,
+    build_endure_tree_suppression, build_overlay_volume_mesh, compute_rgba_content_key,
+    compute_vertex_aabb, flat_world_to_geo, geo_to_flat_world, geo_to_flat_world_relief,
+    instance_tile_local_matrix, instance_world_matrix_with_ground, is_endure_tree_asset_id,
+    is_low_groundcover_asset_id, is_prop_suppressed_by_model_footprints, kit_density_share, kit_thinned_count,
+    mercator_tile_size_meters, parse_endure_tile_key, parse_tile_prop_key,
     partition_and_sort_tile_quarters, point_in_ring, point_to_segment_distance_2d, tile_center_geo,
     tile_local_model_matrix, tile_prop_density_share, tile_prop_detail_level, tile_prop_quarter,
-    tile_prop_quarter_drawn_count, tile_uv_to_geo, tree_instance_priority, tree_priority_hash,
-    validate_procedural_building_buffer,
+    tile_prop_quarter_detail_level, tile_prop_quarter_drawn_count, tile_uv_to_geo,
+    tree_instance_priority, tree_priority_hash, validate_procedural_building_buffer,
 };
+pub use kits::{tile_aabb_center_xy_distance, tile_aabb_within_xy_distance, tile_aabb_xy_distance};
 pub use immkit::{
     IMMKIT_CODEC_DEFLATE_RAW, IMMKIT_CODEC_RAW, ImmKitContents, ImmKitModuleEntry,
     ImmKitModuleInput, ImmKitPack, ImmKitV2DirEntry, ImmKitV2Directory, ImmKitV2Header,
@@ -256,27 +260,27 @@ mod tests {
     #[test]
     fn step2b_upstream_tree_quarter_runs_share_lod_dedup_and_tile_local_matrix() {
         assert_eq!(TILE_PROP_MINIMUM_ZOOM, 14.0);
-        assert_eq!(TILE_PROP_FULL_DENSITY_ZOOM, 18.2);
+        assert_eq!(TILE_PROP_FULL_DENSITY_ZOOM, 18.4);
         assert_eq!(TILE_PROP_NEAR_DETAIL_ZOOM, 16.5);
         assert_eq!(TILE_PROP_MAXIMUM_PER_TILE, 4000);
 
         assert_eq!(tile_prop_density_share(250.0, 13.99), 0.0);
         let share_159 = tile_prop_density_share(250.0, 15.9);
         let share_161 = tile_prop_density_share(250.0, 16.1);
-        let share_162 = tile_prop_density_share(250.0, 16.2);
-        let share_172 = tile_prop_density_share(250.0, 17.2);
-        let share_182 = tile_prop_density_share(250.0, 18.2);
-        assert!((share_159 - 2f32.powf(15.9 - 18.2)).abs() < 1e-5);
-        assert!((share_161 - 2f32.powf(16.1 - 18.2)).abs() < 1e-5);
-        assert!((share_162 - 0.25).abs() < 1e-5);
-        assert!((share_172 - 0.5).abs() < 1e-5);
-        assert_eq!(share_182, 1.0);
+        let share_164 = tile_prop_density_share(250.0, 16.4);
+        let share_174 = tile_prop_density_share(250.0, 17.4);
+        let share_184 = tile_prop_density_share(250.0, 18.4);
+        assert!((share_159 - 2f32.powf(15.9 - 18.4)).abs() < 1e-5);
+        assert!((share_161 - 2f32.powf(16.1 - 18.4)).abs() < 1e-5);
+        assert!((share_164 - 0.25).abs() < 1e-5);
+        assert!((share_174 - 0.5).abs() < 1e-5);
+        assert_eq!(share_184, 1.0);
         assert!(share_161 > share_159 && (share_161 - share_159) < 0.12);
 
         assert_eq!(tile_prop_detail_level(16.49), 1);
         assert_eq!(tile_prop_detail_level(16.5), 0);
-        assert_eq!(tile_prop_quarter_drawn_count(100, share_162), 25);
-        assert_eq!(tile_prop_quarter_drawn_count(100, share_172), 50);
+        assert_eq!(tile_prop_quarter_drawn_count(100, share_164), 25);
+        assert_eq!(tile_prop_quarter_drawn_count(100, share_174), 50);
         assert_eq!(tile_prop_quarter_drawn_count(100, 0.001), 1);
         assert_eq!(tile_prop_quarter_drawn_count(0, 1.0), 0);
 
@@ -346,5 +350,124 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn g2_per_quarter_distance_lod_thresholds_and_aabb_distance() {
+        assert_eq!(TILE_PROP_FULL_DETAIL_ZOOM, 17.5);
+        assert_eq!(TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M, 180.0);
+
+        // z < 16.5 -> always d1
+        assert_eq!(tile_prop_quarter_detail_level(14.0, 0.0), 1);
+        assert_eq!(tile_prop_quarter_detail_level(16.49, 10.0), 1);
+        assert_eq!(tile_prop_quarter_detail_level(16.49, 500.0), 1);
+
+        // 16.5 <= z < 17.5 -> d0 for <= 180 m center distance, d1 for > 180 m
+        assert_eq!(tile_prop_quarter_detail_level(16.5, 0.0), 0);
+        assert_eq!(tile_prop_quarter_detail_level(17.0, 100.0), 0);
+        assert_eq!(tile_prop_quarter_detail_level(17.0, 180.0), 0);
+        assert_eq!(tile_prop_quarter_detail_level(17.0, 180.01), 1);
+        assert_eq!(tile_prop_quarter_detail_level(17.49, 250.0), 1);
+
+        // z >= 17.5 -> always d0 out to full draw distance
+        assert_eq!(tile_prop_quarter_detail_level(17.5, 0.0), 0);
+        assert_eq!(tile_prop_quarter_detail_level(17.5, 500.0), 0);
+        assert_eq!(tile_prop_quarter_detail_level(18.5, 600.0), 0);
+
+        assert_eq!(tile_aabb_xy_distance([0.0, 0.0, 50.0], [-10.0, -10.0, 0.0], [10.0, 10.0, 15.0]), 0.0);
+        assert!((tile_aabb_xy_distance([0.0, 0.0, 50.0], [180.0, 0.0, 0.0], [220.0, 40.0, 15.0]) - 180.0).abs() < 1e-6);
+        assert_eq!(tile_aabb_xy_distance([0.0, 0.0, 50.0], [0.0, 0.0, 0.0], [486.0, 486.0, 15.0]), 0.0);
+        let center_dist = tile_aabb_center_xy_distance([0.0, 0.0, 50.0], [0.0, 0.0, 0.0], [486.0, 486.0, 15.0]);
+        assert!((center_dist - 243.0_f64.hypot(243.0)).abs() < 1e-6);
+        assert_eq!(tile_prop_quarter_detail_level(17.0, center_dist), 1);
+
+        // Fix C1 low-groundcover shadow skip filter.
+        assert!(is_low_groundcover_asset_id("bush_01"));
+        assert!(is_low_groundcover_asset_id("h4bp_bush_m_flat"));
+        assert!(is_low_groundcover_asset_id("itc1_Bush_01"));
+        assert!(is_low_groundcover_asset_id("h4bp_grass_s_flat"));
+        assert!(is_low_groundcover_asset_id("h4bp_flowers_01"));
+        assert!(!is_low_groundcover_asset_id("tree_oak"));
+        assert!(!is_low_groundcover_asset_id("h4bp_tree_oak_m_flat"));
+        assert!(!is_low_groundcover_asset_id("tp_tree_pine_l"));
+        assert!(!is_low_groundcover_asset_id("bench_park"));
+        assert!(!is_low_groundcover_asset_id("lamp_street"));
+        assert!(!is_low_groundcover_asset_id("table_picnic"));
+    }
+
+    #[test]
+    fn g3_selective_upstream_tree_suppression_uncovered_sparse_and_chm_covered() {
+        use crate::tiles::trees::filter_tree_instances_with_endure_suppression;
+
+        assert!(is_endure_tree_asset_id("tree_oak"));
+        assert!(is_endure_tree_asset_id("h4bp_tree_oak_m_flat"));
+        assert!(is_endure_tree_asset_id("tp_tree_pine_l"));
+        assert!(!is_endure_tree_asset_id("h4bp_bush_boxwood"));
+        assert!(!is_endure_tree_asset_id("grass_tuft_a"));
+        assert!(!is_endure_tree_asset_id("flower_bed"));
+        assert!(!is_endure_tree_asset_id("bench_park"));
+        assert!(!is_endure_tree_asset_id("table_picnic"));
+        assert!(!is_endure_tree_asset_id("chair_cafe"));
+        assert!(!is_endure_tree_asset_id("umbrella_patio"));
+        assert!(!is_endure_tree_asset_id("playground_slide"));
+
+        let pack_tree = |tx: f32, ty: f32, tag: u32| -> [u8; 16] {
+            let mut out = [0u8; 16];
+            out[0..4].copy_from_slice(&tx.to_le_bytes());
+            out[4..8].copy_from_slice(&ty.to_le_bytes());
+            out[8..12].copy_from_slice(&15.0f32.to_le_bytes());
+            out[12..16].copy_from_slice(&tag.to_le_bytes());
+            out
+        };
+
+        let tile_point_geo = |z: i32, x: i32, y: i32, tx: f64, ty: f64| -> (f64, f64) {
+            let n = f64::from(1u32 << (z as u32));
+            let nx = (f64::from(x) + tx / 4096.0) / n;
+            let ny = (f64::from(y) + 1.0 - ty / 4096.0) / n;
+            let lng = map_geo::projection::longitude_from_normalized_world_x(nx).to_degrees();
+            let lat = map_geo::projection::latitude_from_normalized_world_y(ny).to_degrees();
+            (lng, lat)
+        };
+
+        let (sparse_lng, sparse_lat) = tile_point_geo(15, 5268, 12708, 2048.0, 2048.0);
+        let (sparse2_lng, sparse2_lat) = tile_point_geo(15, 5268, 12708, 3000.0, 3000.0);
+        let sparse_batch = vec![
+            EndureInstanceInput { lng: sparse_lng, lat: sparse_lat, ..Default::default() },
+            EndureInstanceInput { lng: sparse2_lng, lat: sparse2_lat, ..Default::default() },
+        ];
+        let chm_batch: Vec<EndureInstanceInput> = (0..35)
+            .map(|i| {
+                let (lng, lat) = tile_point_geo(15, 5269, 12708, 500.0 + f64::from(i) * 80.0, 1500.0);
+                EndureInstanceInput { lng, lat, ..Default::default() }
+            })
+            .collect();
+
+        let (covered_z15, sparse_fps) = build_endure_tree_suppression([sparse_batch.as_slice(), chm_batch.as_slice()]);
+        assert!(covered_z15.contains(&(15, 5269, 12708)));
+        assert!(!covered_z15.contains(&(15, 5268, 12708)));
+        assert!(!covered_z15.contains(&(15, 5267, 12710)));
+        assert_eq!(sparse_fps.len(), 2);
+
+        let mut upstream_bytes = Vec::new();
+        upstream_bytes.extend_from_slice(&pack_tree(2048.0, 2048.0, 1));
+        upstream_bytes.extend_from_slice(&pack_tree(2064.0, 2048.0, 2));
+        upstream_bytes.extend_from_slice(&pack_tree(2500.0, 2048.0, 3));
+        let qstarts = [0u32, 0, 1, 1, 3];
+
+        // Case 1: Uncovered tile (Rancho San Antonio, 0 Endure trees) -> 0 suppressed!
+        assert!(filter_tree_instances_with_endure_suppression(15, 5267, 12710, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps).is_none());
+
+        // Case 2: Sparse tile (2 Endure trees) -> only colliding trees within 8 m suppressed; z14 untouched!
+        let (filtered, kept, _) = filter_tree_instances_with_endure_suppression(15, 5268, 12708, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps).expect("sparse tile suppresses colliding trees");
+        assert_eq!(kept, 1);
+        assert_eq!(u32::from_le_bytes(filtered[12..16].try_into().unwrap()), 3);
+        assert!(filter_tree_instances_with_endure_suppression(14, 2634, 6354, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps).is_none());
+
+        // Case 3: CHM-covered z15 tile (SA, >= 30 Endure trees) -> suppressed at z >= 15, untouched at z14!
+        let (_, kept_z15, _) = filter_tree_instances_with_endure_suppression(15, 5269, 12708, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps).expect("CHM tile suppresses z15");
+        assert_eq!(kept_z15, 0);
+        let (_, kept_z16, _) = filter_tree_instances_with_endure_suppression(16, 5269 * 2, 12708 * 2, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps).expect("CHM tile suppresses z16");
+        assert_eq!(kept_z16, 0);
+        assert!(filter_tree_instances_with_endure_suppression(14, 2634, 6354, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps).is_none());
     }
 }

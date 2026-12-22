@@ -432,10 +432,11 @@ struct TreeDraw {
     stencil: u32,
 }
 
-/// Cached per-tile archive-footprint tree filtering outcome for a specific
-/// `(footprints_version, standing_buffer_raw, standing_byte_offset)`.
+/// Cached per-tile archive-footprint & G3 Endure-tree filtering outcome for a specific
+/// `(footprints_version, endure_version, standing_buffer_raw, standing_byte_offset)`.
 struct FilteredTreesEntry {
     version: u64,
+    endure_version: u64,
     source_raw: u64,
     source_offset: u64,
     /// `None` means zero trees in this tile were suppressed (use `standing` as-is).
@@ -1843,11 +1844,17 @@ impl FlatTilesSubsystem {
         let roofs = self.roofs.lock().expect("the roofs").clone();
         let flat = &context.view.presentation.flat;
         let ceiling = buildings::standing_ceiling(flat.render_map_size);
-        let (footprints, footprints_version) = {
+        let (footprints, footprints_version, endure_covered_z15, endure_sparse_footprints, endure_tree_version) = {
             let rb = self.replaced_buildings.lock().expect("the replaced buildings");
-            (rb.model_footprints.clone(), rb.footprints_version)
+            (
+                rb.model_footprints.clone(),
+                rb.footprints_version,
+                rb.endure_tree_covered_z15_tiles.clone(),
+                rb.endure_tree_sparse_footprints.clone(),
+                rb.endure_tree_suppression_version,
+            )
         };
-        if footprints.is_empty() {
+        if footprints.is_empty() && endure_sparse_footprints.is_empty() {
             self.filtered_trees.clear();
         } else {
             let resident = &self.resident;
@@ -1858,6 +1865,13 @@ impl FlatTilesSubsystem {
             let rise = self.tree_rise.height_scale(&placement.square, context.time_seconds);
             if rise <= 0.0 {
                 continue;
+            }
+            // G3 O(1) fast path: skip whole z >= 15 tile covered by dense Endure CHM trees (`>= 30` trees).
+            if tile.z >= crate::endure::ENDURE_TREE_SUPPRESSION_MIN_ZOOM && !endure_covered_z15.is_empty() {
+                let shift = (tile.z - 15) as u32;
+                if shift < 31 && endure_covered_z15.contains(&(15, tile.x >> shift, tile.y >> shift)) {
+                    continue;
+                }
             }
             let tile_key = key(tile);
             let Some((gpu, geometry, landed)) = self.resident.get(&tile_key).and_then(|resident| {
@@ -1872,19 +1886,34 @@ impl FlatTilesSubsystem {
                 continue;
             }
             let Some(cleared) = self.tree_clearance.trees(&self.device, tile, landed, &gpu.buffer, geometry, &roofs.coverage) else { continue };
-            let standing = if footprints.is_empty() {
+            let needs_filter = !footprints.is_empty()
+                || (tile.z >= crate::endure::ENDURE_TREE_SUPPRESSION_MIN_ZOOM && !endure_sparse_footprints.is_empty());
+            let standing = if !needs_filter {
                 cleared
             } else {
                 let cache_key = (tile_key, landed);
                 let source_raw = vk::Handle::as_raw(cleared.buffer.raw());
                 let source_offset = cleared.byte_offset;
-                let needs_rebuild = self
-                    .filtered_trees
-                    .get(&cache_key)
-                    .is_none_or(|entry| entry.version != footprints_version || entry.source_raw != source_raw || entry.source_offset != source_offset);
+                let needs_rebuild = self.filtered_trees.get(&cache_key).is_none_or(|entry| {
+                    entry.version != footprints_version
+                        || entry.endure_version != endure_tree_version
+                        || entry.source_raw != source_raw
+                        || entry.source_offset != source_offset
+                });
                 if needs_rebuild {
                     let raw = cleared.buffer.bytes(cleared.byte_offset, u64::from(cleared.count) * trees::TREE_INSTANCE_STRIDE);
-                    let filtered = trees::filter_tree_instances_against_footprints(tile.z, tile.x, tile.y, &raw, cleared.count, &cleared.quarter_starts, &footprints).map(|(bytes, kept_count, kept_quarters)| {
+                    let filtered = trees::filter_tree_instances_with_endure_suppression(
+                        tile.z,
+                        tile.x,
+                        tile.y,
+                        &raw,
+                        cleared.count,
+                        &cleared.quarter_starts,
+                        &footprints,
+                        &endure_covered_z15,
+                        &endure_sparse_footprints,
+                    )
+                    .map(|(bytes, kept_count, kept_quarters)| {
                         if kept_count == 0 {
                             None
                         } else {
@@ -1895,7 +1924,10 @@ impl FlatTilesSubsystem {
                                 .map(|buffer| trees::StandingTrees { buffer, byte_offset: 0, count: kept_count, quarter_starts: kept_quarters })
                         }
                     });
-                    self.filtered_trees.insert(cache_key, FilteredTreesEntry { version: footprints_version, source_raw, source_offset, filtered });
+                    self.filtered_trees.insert(
+                        cache_key,
+                        FilteredTreesEntry { version: footprints_version, endure_version: endure_tree_version, source_raw, source_offset, filtered },
+                    );
                 }
                 match self.filtered_trees.get(&cache_key).and_then(|entry| entry.filtered.as_ref()) {
                     None => cleared,

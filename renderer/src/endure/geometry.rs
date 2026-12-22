@@ -5,6 +5,7 @@
 //! projection, strict v2 procedural building buffer validation, route/volume/cloud
 //! mesh builders, and archive-model footprint suppression helpers.
 
+use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::PI;
 
 use map_camera::{CameraFrame, Presentation, SurfaceMode};
@@ -199,9 +200,86 @@ pub fn prop_thinned_count(instance_count: usize, share: f32) -> usize {
 /// Upstream `TreeSettings` defaults (`ImmersiveMap` / `ImmersiveMapWeb` / `ImmersiveMapCore` / `ImmersiveMapAndroid`).
 pub const TILE_PROP_MINIMUM_ZOOM: f64 = 14.0;
 pub const TILE_PROP_GROUND_SCATTER_MIN_ZOOM: f64 = 15.2;
-pub const TILE_PROP_FULL_DENSITY_ZOOM: f64 = 18.2;
+pub const TILE_PROP_FULL_DENSITY_ZOOM: f64 = 18.4;
 pub const TILE_PROP_NEAR_DETAIL_ZOOM: f64 = 16.5;
+pub const TILE_PROP_FULL_DETAIL_ZOOM: f64 = 17.5;
+pub const TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M: f64 = 180.0;
 pub const TILE_PROP_MAXIMUM_PER_TILE: usize = 4000;
+
+/// G3 Selective Upstream-Tree Suppression constants across all 4 engines.
+pub const ENDURE_TREE_SUPPRESSION_MIN_ZOOM: i32 = 15;
+pub const ENDURE_TREE_CHM_TILE_THRESHOLD: usize = 30;
+pub const ENDURE_TREE_SUPPRESSION_RADIUS_M: f64 = 8.0;
+
+/// Returns `true` when `asset_id` identifies an Endure tree prop (`tree_*`, `h4bp_tree_*`,
+/// `tp_tree_*`) and NOT bushes, grass tufts, flowers, benches, tables, chairs, umbrellas, or playgrounds.
+pub fn is_endure_tree_asset_id(asset_id: &str) -> bool {
+    let starts_icase = |prefix: &str| {
+        asset_id.len() >= prefix.len()
+            && asset_id.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    };
+    starts_icase("tree_") || starts_icase("h4bp_tree_") || starts_icase("tp_tree_")
+}
+
+/// Returns `true` when `asset_id` identifies low groundcover (`grass`, `flower`, `bush`)
+/// that skips shadow-map rendering. Trees, landmarks, benches, lamps, tables, and structures
+/// return `false` and keep casting shadows.
+pub fn is_low_groundcover_asset_id(asset_id: &str) -> bool {
+    let lower = asset_id.to_ascii_lowercase();
+    lower.contains("grass") || lower.contains("flower") || lower.contains("bush")
+}
+
+/// Computes G3 selective upstream-tree suppression sets from all resident Endure tree prop batches:
+/// - `z15` tiles with `>= 30` Endure trees -> `(15, x, y)` in `covered_z15_tiles` (O(1) whole-tile skip at `z >= 15`).
+/// - `z15` tiles with `1..29` Endure trees -> `8.0 m` normalized Mercator clearance boxes in `sparse_footprints`.
+/// - Uncovered `z15` tiles (`0` Endure trees) -> nothing suppressed.
+pub fn build_endure_tree_suppression<'a>(
+    tree_batches: impl IntoIterator<Item = &'a [EndureInstanceInput]>,
+) -> (BTreeSet<(i32, i32, i32)>, Vec<ArchiveModelFootprint>) {
+    const Z15_TILES_PER_AXIS: f64 = 32_768.0;
+    let limit = max_mercator_latitude();
+    let mut by_z15: HashMap<(i32, i32), Vec<(f64, f64, f64)>> = HashMap::new();
+    for instances in tree_batches {
+        for inst in instances {
+            if !inst.lat.is_finite() || !inst.lng.is_finite() {
+                continue;
+            }
+            let lat_rad = inst.lat.to_radians().clamp(-limit, limit);
+            let lng_rad = inst.lng.to_radians();
+            let [nx, ny] = world_mercator(lat_rad, lng_rad);
+            let tx = (nx * Z15_TILES_PER_AXIS).floor().clamp(0.0, Z15_TILES_PER_AXIS - 1.0) as i32;
+            let ty = (ny * Z15_TILES_PER_AXIS).floor().clamp(0.0, Z15_TILES_PER_AXIS - 1.0) as i32;
+            by_z15.entry((tx, ty)).or_default().push((nx, ny, lat_rad));
+        }
+    }
+    let mut covered_z15_tiles = BTreeSet::new();
+    let mut sparse_tiles: Vec<((i32, i32), Vec<(f64, f64, f64)>)> = Vec::new();
+    for (tile_xy, points) in by_z15 {
+        if points.len() >= ENDURE_TREE_CHM_TILE_THRESHOLD {
+            covered_z15_tiles.insert((15, tile_xy.0, tile_xy.1));
+        } else {
+            sparse_tiles.push((tile_xy, points));
+        }
+    }
+    sparse_tiles.sort_by_key(|&(xy, _)| xy);
+    let mut sparse_footprints = Vec::new();
+    for (_, points) in sparse_tiles {
+        for (nx, ny, lat_rad) in points {
+            let half_n = ENDURE_TREE_SUPPRESSION_RADIUS_M * world_units_per_meter(lat_rad, 1.0);
+            if half_n > 0.0 && half_n.is_finite() {
+                sparse_footprints.push(ArchiveModelFootprint {
+                    min_x: nx - half_n,
+                    min_y: ny - half_n,
+                    max_x: nx + half_n,
+                    max_y: ny + half_n,
+                    min_z_m: 0.0,
+                    max_z_m: 1_000.0,
+                });
+            }
+        }
+    }
+    (covered_z15_tiles, sparse_footprints)
+}
 
 /// Exact upstream `tile-parse/src/trees/scatter.rs::hash(cell_x, cell_y, salt)`.
 pub fn tree_priority_hash(x: u32, y: u32, salt: u32) -> u32 {
@@ -304,6 +382,22 @@ pub fn tile_prop_quarter_drawn_count(quarter_len: usize, share: f32) -> usize {
 /// Upstream `TreeRenderSubsystem`: `detail 0` at `zoom >= 16.5`, `detail 1` below `16.5`.
 pub fn tile_prop_detail_level(zoom: f64) -> u8 {
     if zoom >= TILE_PROP_NEAR_DETAIL_ZOOM { 0 } else { 1 }
+}
+
+/// G2 Per-Quarter Distance-Aware LOD:
+/// - `zoom < 16.5`: detail `1` (`_lod1`).
+/// - `zoom >= 17.5`: detail `0` (`d0`, full detail out to full draw distance).
+/// - `16.5 <= zoom < 17.5`: detail `0` when `quarter_center_dist_m <= 180.0 m`, else detail `1` (`_lod1`).
+pub fn tile_prop_quarter_detail_level(zoom: f64, quarter_center_dist_m: f64) -> u8 {
+    if zoom < TILE_PROP_NEAR_DETAIL_ZOOM {
+        1
+    } else if zoom >= TILE_PROP_FULL_DETAIL_ZOOM {
+        0
+    } else if quarter_center_dist_m <= TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M {
+        0
+    } else {
+        1
+    }
 }
 
 /// Partitions `instances` into 4 geographic quarters (`TileQuarters`), sorts each deterministically

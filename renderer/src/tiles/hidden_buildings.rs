@@ -114,6 +114,14 @@ pub struct ReplacedBuildings {
     pub model_footprints: Vec<ArchiveModelFootprint>,
     /// Monotonic revision bumped whenever `model_footprints` changes.
     pub footprints_version: u64,
+    /// `z15` tiles `(15, x, y)` covered by dense Endure CHM/OSM trees (`>= 30` trees in tile),
+    /// suppressing upstream basemap trees on `z >= 15` tiles while leaving `z14` intact.
+    pub endure_tree_covered_z15_tiles: BTreeSet<(i32, i32, i32)>,
+    /// `8.0 m` normalized Mercator clearance boxes for sparse Endure trees (`1..29` per z15 tile),
+    /// applied only on upstream tiles with `z >= 15`.
+    pub endure_tree_sparse_footprints: Vec<ArchiveModelFootprint>,
+    /// Monotonic revision bumped ONLY when Endure tree suppression state changes (never per-frame).
+    pub endure_tree_suppression_version: u64,
 }
 
 impl ReplacedBuildings {
@@ -149,6 +157,36 @@ impl ReplacedBuildings {
     /// Sets the tiles `(z, x, y)` covered by procedural buildings.
     pub fn set_procedural_covered_tiles(&mut self, tiles: BTreeSet<(i32, i32, i32)>) {
         self.procedural_covered_tiles = tiles;
+    }
+
+    /// Replaces the Endure tree suppression state (dense CHM-covered z15 tiles + sparse 8 m
+    /// tree footprints), bumping `endure_tree_suppression_version` only when changed.
+    pub fn set_endure_tree_suppression(
+        &mut self,
+        covered_z15_tiles: BTreeSet<(i32, i32, i32)>,
+        sparse_footprints: Vec<ArchiveModelFootprint>,
+    ) {
+        if self.endure_tree_covered_z15_tiles != covered_z15_tiles
+            || self.endure_tree_sparse_footprints != sparse_footprints
+        {
+            self.endure_tree_covered_z15_tiles = covered_z15_tiles;
+            self.endure_tree_sparse_footprints = sparse_footprints;
+            self.endure_tree_suppression_version = self.endure_tree_suppression_version.wrapping_add(1);
+        }
+    }
+
+    /// Returns `true` if upstream basemap trees for tile `(z, x, y)` are wholly suppressed
+    /// by a dense Endure CHM-covered z15 tile. Always returns `false` for `z < 15` (`z14` intact).
+    #[inline]
+    pub fn is_endure_tree_tile_covered(&self, z: i32, x: i32, y: i32) -> bool {
+        if z < 15 || x < 0 || y < 0 || self.endure_tree_covered_z15_tiles.is_empty() {
+            return false;
+        }
+        let shift = (z - 15) as u32;
+        if shift >= 31 {
+            return false;
+        }
+        self.endure_tree_covered_z15_tiles.contains(&(15, x >> shift, y >> shift))
     }
 
     /// Returns `true` if a basemap tile `(z, x, y)` is covered by a procedural building tile

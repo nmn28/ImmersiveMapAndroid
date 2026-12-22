@@ -13,7 +13,7 @@
 //!   ground-relief grounding (`relative_to_ground`), 600 m / 4500 m distance culling,
 //!   shadow casting, and nearest-hit ray picking (`EndurePickKind::InstancedProp`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -34,14 +34,14 @@ use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, PipelineDescription, Resource, Sampler, VulkanError};
 
 use super::geometry::{
-    EndureReliefFrame, SharedPropTexKey, TILE_PROP_MAXIMUM_PER_TILE, compute_rgba_content_key,
-    compute_vertex_aabb, flat_world_to_geo, geo_to_flat_world_relief, instance_tile_local_matrix,
-    instance_world_matrix_with_ground, kit_density_share, kit_thinned_count,
-    mercator_tile_size_meters, parse_endure_tile_key, parse_tile_prop_key,
-    partition_and_sort_tile_quarters, prop_density_share, prop_thinned_count,
+    EndureReliefFrame, SharedPropTexKey, TILE_PROP_MAXIMUM_PER_TILE, build_endure_tree_suppression,
+    compute_rgba_content_key, compute_vertex_aabb, flat_world_to_geo, geo_to_flat_world_relief,
+    instance_tile_local_matrix, instance_world_matrix_with_ground, is_endure_tree_asset_id,
+    is_low_groundcover_asset_id, kit_density_share, kit_thinned_count, mercator_tile_size_meters, parse_endure_tile_key,
+    parse_tile_prop_key, partition_and_sort_tile_quarters, prop_density_share, prop_thinned_count,
     resolve_prop_max_distance_m, tile_center_geo, tile_local_model_matrix,
-    tile_prop_density_share, tile_prop_detail_level, tile_prop_quarter_drawn_count, transform_dir,
-    transform_point,
+    tile_prop_density_share, tile_prop_detail_level, tile_prop_quarter_detail_level,
+    tile_prop_quarter_drawn_count, transform_dir, transform_point,
 };
 use super::immkit::{IMMKIT_CODEC_RAW, ImmKitContents, decode_immkit_v2_chunk, validate_immkit_v2_raw_payload};
 use super::picking::ray_aabb_intersect;
@@ -214,6 +214,28 @@ impl<T> SlotTable<T> {
     }
 }
 
+/// Returns the closest XY distance (metres) from `eye_local` to the tile-local AABB `[aabb_min, aabb_max]`.
+pub fn tile_aabb_xy_distance(
+    eye_local: [f64; 3],
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+) -> f64 {
+    let cx = eye_local[0].clamp(f64::from(aabb_min[0]), f64::from(aabb_max[0]));
+    let cy = eye_local[1].clamp(f64::from(aabb_min[1]), f64::from(aabb_max[1]));
+    (cx - eye_local[0]).hypot(cy - eye_local[1])
+}
+
+/// Returns the XY distance (metres) from `eye_local` to the center of the tile-local AABB `[aabb_min, aabb_max]`.
+pub fn tile_aabb_center_xy_distance(
+    eye_local: [f64; 3],
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+) -> f64 {
+    let cx = 0.5 * (f64::from(aabb_min[0]) + f64::from(aabb_max[0]));
+    let cy = 0.5 * (f64::from(aabb_min[1]) + f64::from(aabb_max[1]));
+    (cx - eye_local[0]).hypot(cy - eye_local[1])
+}
+
 /// Returns `true` when the closest XY point on the tile-local AABB `[aabb_min, aabb_max]`
 /// to `eye_local` lies within `max_draw_distance_m` metres.
 pub fn tile_aabb_within_xy_distance(
@@ -222,9 +244,7 @@ pub fn tile_aabb_within_xy_distance(
     aabb_max: [f32; 3],
     max_draw_distance_m: f64,
 ) -> bool {
-    let cx = eye_local[0].clamp(f64::from(aabb_min[0]), f64::from(aabb_max[0]));
-    let cy = eye_local[1].clamp(f64::from(aabb_min[1]), f64::from(aabb_max[1]));
-    (cx - eye_local[0]).hypot(cy - eye_local[1]) <= max_draw_distance_m
+    tile_aabb_xy_distance(eye_local, aabb_min, aabb_max) <= max_draw_distance_m
 }
 
 /// Exact 8-corner clip-space AABB frustum test against a column-major `pv_tile` matrix
@@ -285,6 +305,7 @@ struct TilePropCameraSlot {
     cam_world_group: Group,
     cam_near_buf: Buffer,
     cam_near_group: Group,
+    #[allow(dead_code)]
     cam_far_buf: Buffer,
     cam_far_group: Group,
     last_computed_frame: u64,
@@ -497,6 +518,9 @@ pub(crate) struct EndureKitsRenderer {
     sorted_prop_far_shadow_draws: Vec<SortedPropDraw>,
     instance_scratch: Vec<u8>,
     kit_buildings_version: u64,
+    endure_tree_covered_z15_tiles: BTreeSet<(i32, i32, i32)>,
+    endure_tree_sparse_footprints: Vec<ArchiveModelFootprint>,
+    endure_tree_suppression_version: u64,
     drawn_prop_count_last_frame: u32,
     drawn_instanced_triangle_count_last_frame: u64,
     instanced_batch_rebuilds_total: u64,
@@ -737,6 +761,9 @@ impl EndureKitsRenderer {
             sorted_prop_far_shadow_draws: Vec::new(),
             instance_scratch: Vec::new(),
             kit_buildings_version: 0,
+            endure_tree_covered_z15_tiles: BTreeSet::new(),
+            endure_tree_sparse_footprints: Vec::new(),
+            endure_tree_suppression_version: 0,
             drawn_prop_count_last_frame: 0,
             drawn_instanced_triangle_count_last_frame: 0,
             instanced_batch_rebuilds_total: 0,
@@ -1321,9 +1348,14 @@ impl EndureKitsRenderer {
         let parsed_tile = parse_tile_prop_key(&batch_key);
         let is_static_tile_prop = parsed_tile.is_some() && raw_max_draw_m <= 700.0;
 
-        if let Some(old_slot) = self.instanced_batches.remove(&batch_key) {
-            self.instanced_batch_slots.remove(old_slot);
-        }
+        let old_was_tree = if let Some(old_slot) = self.instanced_batches.remove(&batch_key) {
+            self.instanced_batch_slots
+                .remove(old_slot)
+                .is_some_and(|b| is_endure_tree_asset_id(&b.asset_id))
+        } else {
+            false
+        };
+        let new_is_tree = is_endure_tree_asset_id(&asset_id);
 
         if let (true, Some(tile)) = (is_static_tile_prop, parsed_tile) {
             let (sorted_inputs, quarter_starts) =
@@ -1387,6 +1419,9 @@ impl EndureKitsRenderer {
             });
             self.instanced_batches.insert(batch_key, slot);
             self.prune_unused_tile_prop_cameras();
+            if old_was_tree || new_is_tree {
+                self.rebuild_endure_tree_suppression();
+            }
             return Ok(());
         }
 
@@ -1420,19 +1455,60 @@ impl EndureKitsRenderer {
         });
         self.instanced_batches.insert(batch_key, slot);
         self.prune_unused_tile_prop_cameras();
+        if old_was_tree || new_is_tree {
+            self.rebuild_endure_tree_suppression();
+        }
         Ok(())
     }
 
     pub fn remove_instanced_batch(&mut self, batch_key: &str) -> bool {
+        let mut removed_tree = false;
         let removed = if let Some(slot) = self.instanced_batches.remove(batch_key) {
-            self.instanced_batch_slots.remove(slot).is_some()
+            if let Some(batch) = self.instanced_batch_slots.remove(slot) {
+                removed_tree = is_endure_tree_asset_id(&batch.asset_id);
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
         if removed {
             self.prune_unused_tile_prop_cameras();
+            if removed_tree {
+                self.rebuild_endure_tree_suppression();
+            }
         }
         removed
+    }
+
+    /// Dense CHM-covered `z15` tiles (`>= 30` Endure trees) suppressing upstream trees at `z >= 15`.
+    pub fn endure_tree_covered_z15_tiles(&self) -> &BTreeSet<(i32, i32, i32)> {
+        &self.endure_tree_covered_z15_tiles
+    }
+
+    /// `8.0 m` normalized Mercator clearance boxes for sparse Endure trees (`1..29` per z15 tile).
+    pub fn endure_tree_sparse_footprints(&self) -> &[ArchiveModelFootprint] {
+        &self.endure_tree_sparse_footprints
+    }
+
+    /// Monotonic revision bumped ONLY when an Endure tree prop batch is added, updated, or removed.
+    pub fn endure_tree_suppression_version(&self) -> u64 {
+        self.endure_tree_suppression_version
+    }
+
+    fn rebuild_endure_tree_suppression(&mut self) {
+        let (covered, sparse) = build_endure_tree_suppression(
+            self.instanced_batches.values().filter_map(|&slot| {
+                let batch = self.instanced_batch_slots.get(slot)?;
+                is_endure_tree_asset_id(&batch.asset_id).then_some(batch.inputs.as_slice())
+            }),
+        );
+        if self.endure_tree_covered_z15_tiles != covered || self.endure_tree_sparse_footprints != sparse {
+            self.endure_tree_covered_z15_tiles = covered;
+            self.endure_tree_sparse_footprints = sparse;
+            self.endure_tree_suppression_version = self.endure_tree_suppression_version.wrapping_add(1);
+        }
     }
 
     pub fn drawn_prop_count(&self) -> u32 {
@@ -1472,6 +1548,7 @@ impl EndureKitsRenderer {
         self.kit_drawn_instances_last_frame = 0;
         self.instanced_batches.clear();
         self.instanced_batch_slots.clear();
+        self.rebuild_endure_tree_suppression();
         self.instanced_meshes.clear();
         self.instanced_mesh_slots.clear();
         self.shared_prop_textures.clear();
@@ -1660,20 +1737,21 @@ impl EndureKitsRenderer {
         for (batch_key, &batch_slot) in &self.instanced_batches {
             let Some(batch) = self.instanced_batch_slots.get_mut(batch_slot) else { continue };
             batch.active_detail_level = detail_level;
-            let resolved_mesh = if detail_level >= 1
-                && let Some(&lod1_slot) = self.instanced_meshes.get(&batch.lod1_asset_id)
-                && let Some(m) = self.instanced_mesh_slots.get(lod1_slot)
-            {
-                Some((lod1_slot, m.index_count, m.tex_sort_id))
-            } else {
-                self.instanced_meshes
-                    .get(&batch.asset_id)
-                    .and_then(|&s| self.instanced_mesh_slots.get(s).map(|m| (s, m.index_count, m.tex_sort_id)))
-            };
+            let lod0_mesh = self
+                .instanced_meshes
+                .get(&batch.asset_id)
+                .and_then(|&s| self.instanced_mesh_slots.get(s).map(|m| (s, m.index_count, m.tex_sort_id)));
+            let lod1_mesh = self
+                .instanced_meshes
+                .get(&batch.lod1_asset_id)
+                .and_then(|&s| self.instanced_mesh_slots.get(s).map(|m| (s, m.index_count, m.tex_sort_id)))
+                .or(lod0_mesh);
+            let resolved_mesh = if detail_level >= 1 { lod1_mesh } else { lod0_mesh.or(lod1_mesh) };
             let Some((mesh_slot, mesh_index_count, tex_sort_id)) = resolved_mesh else {
                 batch.active_count = 0;
                 continue;
             };
+            let (shadow_mesh_slot, _, shadow_tex_sort_id) = lod1_mesh.unwrap_or((mesh_slot, mesh_index_count, tex_sort_id));
 
             if let Some(tp) = &mut batch.tile_prop {
                 let needs_relief = batch.has_relative_to_ground && tp.built_relief_sig != relief_sig;
@@ -1760,28 +1838,38 @@ impl EndureKitsRenderer {
                 }
 
                 let mut batch_world = 0u32;
+                let mut batch_world_tris = 0u64;
                 let mut batch_near_shadow = 0u32;
-                let mut batch_far_shadow = 0u32;
                 let relief_pad_m = if relief.is_active && batch.has_relative_to_ground { 250.0 } else { 0.0 };
+                let casts_near_shadow = has_shadows && !is_low_groundcover_asset_id(&batch.asset_id);
                 for (q_idx, q_opt) in tp.quarters.iter().enumerate() {
                     let Some(q) = q_opt.as_ref() else { continue };
                     if q.count == 0 {
                         continue;
                     }
-                    if !tile_aabb_within_xy_distance(cam_slot.eye_local, q.aabb_min, q.aabb_max, batch.max_draw_distance_m) {
+                    let quarter_dist_m = tile_aabb_xy_distance(cam_slot.eye_local, q.aabb_min, q.aabb_max);
+                    if quarter_dist_m > batch.max_draw_distance_m {
                         continue;
                     }
+                    let quarter_center_dist_m = tile_aabb_center_xy_distance(cam_slot.eye_local, q.aabb_min, q.aabb_max);
+                    let q_detail = tile_prop_quarter_detail_level(context.planning_zoom, quarter_center_dist_m);
+                    let Some((q_mesh_slot, q_mesh_index_count, q_tex_sort_id)) =
+                        (if q_detail >= 1 { lod1_mesh } else { lod0_mesh.or(lod1_mesh) })
+                    else {
+                        continue;
+                    };
                     let in_view = is_tile_aabb_visible_in_clip(&cam_slot.pv_tile, q.aabb_min, q.aabb_max, relief_pad_m);
-                    let in_near_shadow = has_shadows
+                    // Static tile props (<= 700 m) cast NEAR shadows only (never FarShadowCasters),
+                    // and low groundcover (grass/flower/bush) skips shadow-map rendering.
+                    let in_near_shadow = casts_near_shadow
                         && is_tile_aabb_visible_in_clip(&cam_slot.near_lpv_tile, q.aabb_min, q.aabb_max, relief_pad_m);
-                    let in_far_shadow = has_shadows
-                        && is_tile_aabb_visible_in_clip(&cam_slot.far_lpv_tile, q.aabb_min, q.aabb_max, relief_pad_m);
                     let drawn = tile_prop_quarter_drawn_count(q.count as usize, effective_share) as u32;
                     if in_view && drawn > 0 {
                         batch_world = batch_world.saturating_add(drawn);
+                        batch_world_tris = batch_world_tris.saturating_add(u64::from(q_mesh_index_count / 3) * u64::from(drawn));
                         self.sorted_prop_world_draws.push(SortedPropDraw {
-                            tex_sort_id,
-                            mesh_slot: mesh_slot as u32,
+                            tex_sort_id: q_tex_sort_id,
+                            mesh_slot: q_mesh_slot as u32,
                             cam_slot: cam_slot_idx as u32,
                             batch_slot: batch_slot as u32,
                             quarter_idx: q_idx as u8,
@@ -1791,19 +1879,8 @@ impl EndureKitsRenderer {
                     if in_near_shadow && drawn > 0 {
                         batch_near_shadow = batch_near_shadow.saturating_add(drawn);
                         self.sorted_prop_near_shadow_draws.push(SortedPropDraw {
-                            tex_sort_id,
-                            mesh_slot: mesh_slot as u32,
-                            cam_slot: cam_slot_idx as u32,
-                            batch_slot: batch_slot as u32,
-                            quarter_idx: q_idx as u8,
-                            instance_count: drawn,
-                        });
-                    }
-                    if in_far_shadow && drawn > 0 {
-                        batch_far_shadow = batch_far_shadow.saturating_add(drawn);
-                        self.sorted_prop_far_shadow_draws.push(SortedPropDraw {
-                            tex_sort_id,
-                            mesh_slot: mesh_slot as u32,
+                            tex_sort_id: shadow_tex_sort_id,
+                            mesh_slot: shadow_mesh_slot as u32,
                             cam_slot: cam_slot_idx as u32,
                             batch_slot: batch_slot as u32,
                             quarter_idx: q_idx as u8,
@@ -1820,36 +1897,24 @@ impl EndureKitsRenderer {
                     );
                     cam_slot.last_world_uploaded_frame = prop_frame_id;
                 }
-                let batch_shadow = batch_near_shadow.max(batch_far_shadow);
-                if batch_shadow > 0 {
+                if batch_near_shadow > 0 {
                     if cam_slot.last_shadow_uploaded_frame != prop_frame_id {
                         frame.write(
                             &cam_slot.cam_near_buf,
                             0,
                             &pack_kit_camera(&cam_slot.pv_tile_f32, cam_slot.eye_local, 1.0, &cam_slot.near_lpv_tile),
                         );
-                        frame.write(
-                            &cam_slot.cam_far_buf,
-                            0,
-                            &pack_kit_camera(&cam_slot.pv_tile_f32, cam_slot.eye_local, 1.0, &cam_slot.far_lpv_tile),
-                        );
                         cam_slot.last_shadow_uploaded_frame = prop_frame_id;
                     }
-                    if batch_near_shadow > 0 {
-                        batch_key.hash(&mut caster_hashes[0]);
-                        batch_near_shadow.hash(&mut caster_hashes[0]);
-                        footprints_version.hash(&mut caster_hashes[0]);
-                        has_casters[0] = true;
-                    }
-                    if batch_far_shadow > 0 {
-                        batch_key.hash(&mut caster_hashes[1]);
-                        batch_far_shadow.hash(&mut caster_hashes[1]);
-                        footprints_version.hash(&mut caster_hashes[1]);
-                        has_casters[1] = true;
-                    }
+                    batch_key.hash(&mut caster_hashes[0]);
+                    batch_near_shadow.hash(&mut caster_hashes[0]);
+                    footprints_version.hash(&mut caster_hashes[0]);
+                    combined_building_ver.hash(&mut caster_hashes[0]);
+                    tp.built_relief_sig.hash(&mut caster_hashes[0]);
+                    has_casters[0] = true;
                 }
                 total_props = total_props.saturating_add(batch_world);
-                total_tris = total_tris.saturating_add(u64::from(mesh_index_count / 3) * u64::from(batch_world));
+                total_tris = total_tris.saturating_add(batch_world_tris);
                 continue;
             }
 
@@ -1935,12 +2000,22 @@ impl EndureKitsRenderer {
                 };
                 self.sorted_prop_world_draws.push(draw);
                 if has_shadows {
-                    self.sorted_prop_near_shadow_draws.push(draw);
-                    self.sorted_prop_far_shadow_draws.push(draw);
+                    let shadow_draw = SortedPropDraw {
+                        tex_sort_id: shadow_tex_sort_id,
+                        mesh_slot: shadow_mesh_slot as u32,
+                        ..draw
+                    };
+                    self.sorted_prop_near_shadow_draws.push(shadow_draw);
+                    if has_far_shadow {
+                        self.sorted_prop_far_shadow_draws.push(shadow_draw);
+                    }
                 }
                 total_props = total_props.saturating_add(active);
                 total_tris = total_tris.saturating_add(u64::from(mesh_index_count / 3) * u64::from(active));
                 for i in 0..2 {
+                    if i == 1 && !has_far_shadow {
+                        continue;
+                    }
                     batch_key.hash(&mut caster_hashes[i]);
                     active.hash(&mut caster_hashes[i]);
                     footprints_version.hash(&mut caster_hashes[i]);
@@ -1949,11 +2024,11 @@ impl EndureKitsRenderer {
             }
         }
         self.sorted_prop_world_draws
-            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot));
+            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot, d.batch_slot, d.quarter_idx));
         self.sorted_prop_near_shadow_draws
-            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot));
+            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot, d.batch_slot, d.quarter_idx));
         self.sorted_prop_far_shadow_draws
-            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot));
+            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot, d.batch_slot, d.quarter_idx));
         self.drawn_prop_count_last_frame = total_props;
         self.drawn_instanced_triangle_count_last_frame = total_tris;
 

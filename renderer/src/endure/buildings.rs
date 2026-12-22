@@ -694,11 +694,28 @@ impl EndureWorldSubsystem {
     }
 
     pub fn set_instanced_batch(&mut self, batch_key: String, asset_id: String, instances: Vec<EndureInstanceInput>) -> Result<(), String> {
-        self.kits.set_instanced_batch(batch_key, asset_id, instances)
+        let prev_ver = self.kits.endure_tree_suppression_version();
+        let res = self.kits.set_instanced_batch(batch_key, asset_id, instances);
+        if self.kits.endure_tree_suppression_version() != prev_ver {
+            self.sync_endure_tree_suppression();
+        }
+        res
     }
 
     pub fn remove_instanced_batch(&mut self, batch_key: &str) -> bool {
-        self.kits.remove_instanced_batch(batch_key)
+        let prev_ver = self.kits.endure_tree_suppression_version();
+        let removed = self.kits.remove_instanced_batch(batch_key);
+        if self.kits.endure_tree_suppression_version() != prev_ver {
+            self.sync_endure_tree_suppression();
+        }
+        removed
+    }
+
+    fn sync_endure_tree_suppression(&self) {
+        self.replaced.lock().expect("the replaced buildings").set_endure_tree_suppression(
+            self.kits.endure_tree_covered_z15_tiles().clone(),
+            self.kits.endure_tree_sparse_footprints().to_vec(),
+        );
     }
 
     pub fn drawn_prop_count(&self) -> u32 {
@@ -890,6 +907,7 @@ impl EndureWorldSubsystem {
         self.drawn_keys.clear();
         self.caster_keys.iter_mut().for_each(Vec::clear);
         self.kits.clear();
+        self.sync_endure_tree_suppression();
         self.water.clear();
         self.weather.clear();
         self.overlays.clear();
