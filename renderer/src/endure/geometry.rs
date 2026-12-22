@@ -24,7 +24,7 @@ use crate::tiles::hidden_buildings::ArchiveModelFootprint;
 use super::picking::unproject_screen_ray;
 use super::types::{
     ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_FLAG_LANDMARK, EndureDrapedRoute, EndureInstanceInput,
-    EndureOverlayVolume, KIT_FULL_DENSITY_ZOOM, KIT_MINIMUM_ZOOM,
+    EndureKitBuildingPickSpan, EndureOverlayVolume, KIT_FULL_DENSITY_ZOOM, KIT_MINIMUM_ZOOM,
 };
 
 /// Active ground-relief scaling state for a single frame.
@@ -227,6 +227,146 @@ pub fn is_endure_tree_asset_id(asset_id: &str) -> bool {
 pub fn is_low_groundcover_asset_id(asset_id: &str) -> bool {
     let lower = asset_id.to_ascii_lowercase();
     lower.contains("grass") || lower.contains("flower") || lower.contains("bush")
+}
+
+/// Returns `true` when `asset_id` identifies foliage (trees, palms, bushes, shrubs, cacti,
+/// grass, flowers) that enforces horizontal crown-radius clearance against every building
+/// footprint (procedural, kit, and archive/landmark). Street furniture (benches, lamps,
+/// café tables, umbrellas) returns `false` so props placed near building walls stay visible.
+pub fn is_endure_foliage_asset_id(asset_id: &str) -> bool {
+    if is_endure_tree_asset_id(asset_id) || is_low_groundcover_asset_id(asset_id) {
+        return true;
+    }
+    let lower = asset_id.to_ascii_lowercase();
+    lower.contains("tree")
+        || lower.contains("palm")
+        || lower.contains("bush")
+        || lower.contains("shrub")
+        || lower.contains("cactus")
+        || lower.contains("saguaro")
+        || lower.contains("grass")
+        || lower.contains("flower")
+}
+
+/// Computes the horizontal building-clearance radius in metres for an instanced prop:
+/// - Foliage (`is_endure_foliage_asset_id(asset_id)`): `max(local_radius_xz_m * max(|sx|, |sy|), 0.5)`.
+/// - Non-foliage street furniture: `0.0` (exact origin-only test; preserves café tables near walls).
+pub fn prop_building_clearance_radius_m(asset_id: &str, local_radius_xz_m: f32, scale_xyz: [f32; 3]) -> f32 {
+    if !is_endure_foliage_asset_id(asset_id) {
+        return 0.0;
+    }
+    let horiz_scale = scale_xyz[0].abs().max(scale_xyz[1].abs());
+    let safe_scale = if horiz_scale.is_finite() { horiz_scale } else { 1.0 };
+    let safe_radius = if local_radius_xz_m.is_finite() && local_radius_xz_m > 0.0 { local_radius_xz_m } else { 0.0 };
+    (safe_radius * safe_scale).max(0.5)
+}
+
+/// Precomputed tile-origin projection and local span envelope for O(1) cross-tile prechecks.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildingSpanBounds {
+    pub o_nx: f64,
+    pub o_ny: f64,
+    pub m_per_norm: f64,
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+}
+
+pub fn compute_building_span_bounds(tile_lat: f64, tile_lng: f64, spans: &[EndureKitBuildingPickSpan]) -> Option<BuildingSpanBounds> {
+    if spans.is_empty() {
+        return None;
+    }
+    let limit = max_mercator_latitude();
+    let o_lat_rad = tile_lat.to_radians().clamp(-limit, limit);
+    let [o_nx, o_ny] = world_mercator(o_lat_rad, tile_lng.to_radians());
+    let m_per_norm = 40_075_016.686 * o_lat_rad.cos().abs().max(1e-6);
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for s in spans {
+        min_x = min_x.min(s.min_x.min(s.max_x));
+        max_x = max_x.max(s.min_x.max(s.max_x));
+        min_y = min_y.min(s.min_y.min(s.max_y));
+        max_y = max_y.max(s.min_y.max(s.max_y));
+    }
+    if !(min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()) {
+        return None;
+    }
+    Some(BuildingSpanBounds { o_nx, o_ny, m_per_norm, min_x, max_x, min_y, max_y })
+}
+
+#[inline]
+pub fn building_spans_hit_expanded(
+    inst_nx: f64,
+    inst_ny: f64,
+    crown_r_m: f32,
+    bounds: BuildingSpanBounds,
+    spans: &[EndureKitBuildingPickSpan],
+) -> bool {
+    let mut dnx = inst_nx - bounds.o_nx;
+    if dnx > 0.5 {
+        dnx -= 1.0;
+    } else if dnx < -0.5 {
+        dnx += 1.0;
+    }
+    let east_m = (dnx * bounds.m_per_norm) as f32;
+    let north_m = ((bounds.o_ny - inst_ny) * bounds.m_per_norm) as f32;
+    let r = crown_r_m.max(0.0);
+    if east_m < bounds.min_x - r || east_m > bounds.max_x + r || north_m < bounds.min_y - r || north_m > bounds.max_y + r {
+        return false;
+    }
+    spans.iter().any(|s| {
+        let min_x = s.min_x.min(s.max_x) - r;
+        let max_x = s.min_x.max(s.max_x) + r;
+        let min_y = s.min_y.min(s.max_y) - r;
+        let max_y = s.min_y.max(s.max_y) + r;
+        east_m >= min_x && east_m <= max_x && north_m >= min_y && north_m <= max_y
+    })
+}
+
+/// Pure building-clearance predicate across archive/landmark footprints and arbitrary
+/// procedural/kit building span sources (cross-tile, crown-radius expanded for foliage).
+/// Landmarks (`ENDURE_FLAG_LANDMARK`) are never suppressed.
+pub fn is_instance_suppressed_by_building_clearance(
+    asset_id: &str,
+    local_radius_xz_m: f32,
+    inst: &EndureInstanceInput,
+    is_static_tile_prop: bool,
+    model_footprints: &[ArchiveModelFootprint],
+    building_span_sources: &[(Option<BuildingSpanBounds>, &[EndureKitBuildingPickSpan])],
+) -> bool {
+    if (inst.flags & ENDURE_FLAG_LANDMARK) != 0 {
+        return false;
+    }
+    let is_foliage = is_endure_foliage_asset_id(asset_id);
+    let crown_r_m = prop_building_clearance_radius_m(asset_id, local_radius_xz_m, inst.scale_xyz);
+    let limit = max_mercator_latitude();
+    let inst_lat_rad = inst.lat.to_radians().clamp(-limit, limit);
+    let [inst_nx, inst_ny] = world_mercator(inst_lat_rad, inst.lng.to_radians());
+
+    if !model_footprints.is_empty() {
+        let pad_norm = if crown_r_m > 0.0 {
+            f64::from(crown_r_m) / (40_075_016.686 * inst_lat_rad.cos().abs().max(1e-6))
+        } else {
+            0.0
+        };
+        if model_footprints.iter().any(|fp| fp.contains_mercator_xyz_expanded(inst_nx, inst_ny, inst.elev_m, pad_norm)) {
+            return true;
+        }
+    }
+
+    if (is_static_tile_prop || is_foliage) && !building_span_sources.is_empty() {
+        for &(bounds_opt, spans) in building_span_sources {
+            if let Some(bounds) = bounds_opt
+                && building_spans_hit_expanded(inst_nx, inst_ny, crown_r_m, bounds, spans)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Computes G3 selective upstream-tree suppression sets from all resident Endure tree prop batches:
@@ -615,6 +755,23 @@ pub fn compute_vertex_aabb(vertices: &[f32], stride_floats: usize) -> Option<([f
         }
     }
     Some((min, max))
+}
+
+/// Computes horizontal local half-extent `max_i hypot(v.x, v.y)` (metres) over a Z-up
+/// interleaved vertex buffer (`pos3` at offsets `0..3` where X=east, Y=north, Z=up).
+pub fn compute_vertex_horizontal_radius_xy(vertices: &[f32], stride_floats: usize) -> f32 {
+    if stride_floats < 3 || vertices.len() < stride_floats {
+        return 0.0;
+    }
+    let mut max_r2 = 0.0_f32;
+    for chunk in vertices.chunks_exact(stride_floats) {
+        let x = chunk[0];
+        let y = chunk[1];
+        if x.is_finite() && y.is_finite() {
+            max_r2 = max_r2.max(x * x + y * y);
+        }
+    }
+    max_r2.sqrt()
 }
 
 /// Builds a smooth mitered 3D terrain-draped route ribbon for `endure-overlays.wgsl` (`vs_route`).

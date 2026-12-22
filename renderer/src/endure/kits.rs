@@ -34,11 +34,14 @@ use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, PipelineDescription, Resource, Sampler, VulkanError};
 
 use super::geometry::{
-    EndureReliefFrame, SharedPropTexKey, TILE_PROP_MAXIMUM_PER_TILE, build_endure_tree_suppression,
-    compute_rgba_content_key, compute_vertex_aabb, flat_world_to_geo, geo_to_flat_world_relief,
-    instance_tile_local_matrix, instance_world_matrix_with_ground, is_endure_tree_asset_id,
-    is_low_groundcover_asset_id, kit_density_share, kit_thinned_count, mercator_tile_size_meters, parse_endure_tile_key,
-    parse_tile_prop_key, partition_and_sort_tile_quarters, prop_density_share, prop_thinned_count,
+    BuildingSpanBounds, EndureReliefFrame, SharedPropTexKey, TILE_PROP_MAXIMUM_PER_TILE,
+    build_endure_tree_suppression, building_spans_hit_expanded, compute_building_span_bounds,
+    compute_rgba_content_key, compute_vertex_aabb, compute_vertex_horizontal_radius_xy,
+    flat_world_to_geo, geo_to_flat_world_relief, instance_tile_local_matrix,
+    instance_world_matrix_with_ground, is_endure_foliage_asset_id, is_endure_tree_asset_id,
+    is_low_groundcover_asset_id, kit_density_share, kit_thinned_count, mercator_tile_size_meters,
+    parse_endure_tile_key, parse_tile_prop_key, partition_and_sort_tile_quarters,
+    prop_building_clearance_radius_m, prop_density_share, prop_thinned_count,
     resolve_prop_max_distance_m, tile_center_geo, tile_local_model_matrix,
     tile_prop_density_share, tile_prop_detail_level, tile_prop_quarter_detail_level,
     tile_prop_quarter_drawn_count, transform_dir, transform_point,
@@ -145,6 +148,7 @@ pub(crate) struct KitTileInstances {
     instance_count: u32,
     ranges: Vec<KitTileRange>,
     pub building_spans: Vec<EndureKitBuildingPickSpan>,
+    pub span_bounds: Option<BuildingSpanBounds>,
     pub cached_span_lifts_m: Vec<f32>,
     aabb_min_m: [f32; 3],
     aabb_max_m: [f32; 3],
@@ -344,6 +348,8 @@ struct RegisteredInstancedMesh {
     shared_tex_key: Option<SharedPropTexKey>,
     texture_group: Group,
     local_aabb: ([f32; 3], [f32; 3]),
+    /// Horizontal local half-extent `max_i hypot(v.x, v.y)` in metres (Z-up mesh space).
+    local_radius_xz_m: f32,
     byte_size: u64,
 }
 
@@ -365,6 +371,7 @@ struct TilePropBatchData {
     built_footprints_version: u64,
     built_building_version: u64,
     built_relief_sig: u64,
+    built_local_radius_bits: u32,
     byte_size: u64,
 }
 
@@ -377,6 +384,13 @@ struct InstancedBatch {
     instance_buffer: Option<Buffer>,
     instance_group: Option<Group>,
     tile_prop: Option<TilePropBatchData>,
+    /// Cached per-instance building-clearance suppression mask for non-tile batches,
+    /// recomputed ONLY when building/footprint versions or mesh radius change (0 per-frame work).
+    suppressed_mask: Vec<bool>,
+    suppressed_footprints_version: u64,
+    suppressed_building_version: u64,
+    suppressed_local_radius_bits: u32,
+    rejected_by_building_clearance: u32,
     capacity: usize,
     active_count: u32,
     max_draw_distance_m: f64,
@@ -1013,6 +1027,7 @@ impl EndureKitsRenderer {
         self.adjust_module_refcounts(&ranges, 1);
 
         let parsed_tile = parse_endure_tile_key(&tile_key);
+        let span_bounds = compute_building_span_bounds(tile_lat, tile_lng, &building_spans);
         let cached_span_lifts_m = vec![0.0; building_spans.len()];
         let byte_size = inst_bytes.len() as u64 + ENDURE_SURFACE_RELIEF_UNIFORM_BYTES;
         self.kit_tiles.insert(
@@ -1025,6 +1040,7 @@ impl EndureKitsRenderer {
                 instance_count,
                 ranges,
                 building_spans,
+                span_bounds,
                 cached_span_lifts_m,
                 aabb_min_m,
                 aabb_max_m,
@@ -1170,6 +1186,7 @@ impl EndureKitsRenderer {
             (None, 0, self.white_prop_group.clone())
         };
         let local_aabb = compute_vertex_aabb(vertices, ENDURE_KIT_VERTEX_FLOATS).unwrap_or(([0.0; 3], [0.0; 3]));
+        let local_radius_xz_m = compute_vertex_horizontal_radius_xy(vertices, ENDURE_KIT_VERTEX_FLOATS);
         let byte_size = v_bytes.len() as u64 + i_bytes.len() as u64;
         let slot = self.instanced_mesh_slots.insert(RegisteredInstancedMesh {
             tex_sort_id,
@@ -1179,54 +1196,89 @@ impl EndureKitsRenderer {
             shared_tex_key,
             texture_group,
             local_aabb,
+            local_radius_xz_m,
             byte_size,
         });
         self.instanced_meshes.insert(asset_id, slot);
         Ok(())
     }
 
-    fn is_suppressed_by_tile_buildings(
-        tile: (i32, i32, i32),
+    fn is_suppressed_by_building_clearance(
+        asset_id: &str,
+        local_radius_xz_m: f32,
         inst: &EndureInstanceInput,
-        proc_building_spans: &[(Option<T>, f64, f64, &[EndureKitBuildingPickSpan])],
+        is_static_tile_prop: bool,
+        footprints: &[ArchiveModelFootprint],
+        proc_building_spans: &[(Option<BuildingSpanBounds>, &[EndureKitBuildingPickSpan])],
         kit_tiles: &BTreeMap<String, KitTileInstances>,
     ) -> bool {
         if (inst.flags & ENDURE_FLAG_LANDMARK) != 0 {
             return false;
         }
-        let target = T { z: tile.0, x: tile.1, y: tile.2 };
+        let is_foliage = is_endure_foliage_asset_id(asset_id);
+        let crown_r_m = prop_building_clearance_radius_m(asset_id, local_radius_xz_m, inst.scale_xyz);
         let limit = max_mercator_latitude();
-        let [inst_nx, inst_ny] = world_mercator(inst.lat.to_radians().clamp(-limit, limit), inst.lng.to_radians());
-        let hits_spans = |origin_lat: f64, origin_lng: f64, spans: &[EndureKitBuildingPickSpan]| -> bool {
-            if spans.is_empty() {
-                return false;
-            }
-            let o_lat_rad = origin_lat.to_radians().clamp(-limit, limit);
-            let [o_nx, o_ny] = world_mercator(o_lat_rad, origin_lng.to_radians());
-            let m_per_norm = 40_075_016.686 * o_lat_rad.cos().abs().max(1e-6);
-            let mut dnx = inst_nx - o_nx;
-            if dnx > 0.5 { dnx -= 1.0; } else if dnx < -0.5 { dnx += 1.0; }
-            let east_m = (dnx * m_per_norm) as f32;
-            let north_m = ((o_ny - inst_ny) * m_per_norm) as f32;
-            spans.iter().any(|s| {
-                let min_x = s.min_x.min(s.max_x);
-                let max_x = s.min_x.max(s.max_x);
-                let min_y = s.min_y.min(s.max_y);
-                let max_y = s.min_y.max(s.max_y);
-                east_m >= min_x && east_m <= max_x && north_m >= min_y && north_m <= max_y
-            })
-        };
-        for &(pt, olat, olng, spans) in proc_building_spans {
-            if pt == Some(target) && hits_spans(olat, olng, spans) {
+        let inst_lat_rad = inst.lat.to_radians().clamp(-limit, limit);
+        let [inst_nx, inst_ny] = world_mercator(inst_lat_rad, inst.lng.to_radians());
+
+        if !footprints.is_empty() {
+            let pad_norm = if crown_r_m > 0.0 {
+                f64::from(crown_r_m) / (40_075_016.686 * inst_lat_rad.cos().abs().max(1e-6))
+            } else {
+                0.0
+            };
+            if footprints.iter().any(|fp| fp.contains_mercator_xyz_expanded(inst_nx, inst_ny, inst.elev_m, pad_norm)) {
                 return true;
             }
         }
-        for kt in kit_tiles.values() {
-            if kt.parsed_tile == Some(target) && hits_spans(kt.tile_lat, kt.tile_lng, &kt.building_spans) {
-                return true;
+
+        if is_static_tile_prop || is_foliage {
+            for &(bounds_opt, spans) in proc_building_spans {
+                if let Some(bounds) = bounds_opt
+                    && building_spans_hit_expanded(inst_nx, inst_ny, crown_r_m, bounds, spans)
+                {
+                    return true;
+                }
+            }
+            for kt in kit_tiles.values() {
+                if let Some(bounds) = kt.span_bounds
+                    && building_spans_hit_expanded(inst_nx, inst_ny, crown_r_m, bounds, &kt.building_spans)
+                {
+                    return true;
+                }
             }
         }
         false
+    }
+
+    fn rebuild_non_tile_suppression_mask(
+        asset_id: &str,
+        local_radius_xz_m: f32,
+        inputs: &[EndureInstanceInput],
+        footprints: &[ArchiveModelFootprint],
+        proc_building_spans: &[(Option<BuildingSpanBounds>, &[EndureKitBuildingPickSpan])],
+        kit_tiles: &BTreeMap<String, KitTileInstances>,
+        mask: &mut Vec<bool>,
+    ) -> u32 {
+        mask.clear();
+        mask.reserve(inputs.len());
+        let mut rejected = 0u32;
+        for inst in inputs {
+            let suppressed = Self::is_suppressed_by_building_clearance(
+                asset_id,
+                local_radius_xz_m,
+                inst,
+                false,
+                footprints,
+                proc_building_spans,
+                kit_tiles,
+            );
+            mask.push(suppressed);
+            if suppressed {
+                rejected = rejected.saturating_add(1);
+            }
+        }
+        rejected
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1234,7 +1286,8 @@ impl EndureKitsRenderer {
         device: &Arc<Device>,
         prop_instances_layout: &GroupLayout,
         batch_key: &str,
-        tile: (i32, i32, i32),
+        asset_id: &str,
+        local_radius_xz_m: f32,
         tile_lat: f64,
         tile_lng: f64,
         inputs: &[EndureInstanceInput],
@@ -1243,12 +1296,12 @@ impl EndureKitsRenderer {
         relief_strength: f64,
         mesh_radius_m: f64,
         footprints: &[ArchiveModelFootprint],
-        proc_building_spans: &[(Option<T>, f64, f64, &[EndureKitBuildingPickSpan])],
+        proc_building_spans: &[(Option<BuildingSpanBounds>, &[EndureKitBuildingPickSpan])],
         kit_tiles: &BTreeMap<String, KitTileInstances>,
-    ) -> Result<([Option<TilePropQuarterGpu>; 4], u64), VulkanError> {
+    ) -> Result<([Option<TilePropQuarterGpu>; 4], u64, u32), VulkanError> {
         let mut quarters: [Option<TilePropQuarterGpu>; 4] = [None, None, None, None];
         let mut total_bytes = 0u64;
-        let limit = max_mercator_latitude();
+        let mut rejected_count = 0u32;
         let mut bytes_scratch = Vec::new();
         let _ = mesh_radius_m;
 
@@ -1270,13 +1323,16 @@ impl EndureKitsRenderer {
             let mut max_scale_y = 0.0f32;
             for idx in start..end {
                 let inst = &inputs[idx];
-                if !footprints.is_empty() && (inst.flags & ENDURE_FLAG_LANDMARK) == 0 {
-                    let [nx, ny] = world_mercator(inst.lat.to_radians().clamp(-limit, limit), inst.lng.to_radians());
-                    if footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, inst.elev_m)) {
-                        continue;
-                    }
-                }
-                if Self::is_suppressed_by_tile_buildings(tile, inst, proc_building_spans, kit_tiles) {
+                if Self::is_suppressed_by_building_clearance(
+                    asset_id,
+                    local_radius_xz_m,
+                    inst,
+                    true,
+                    footprints,
+                    proc_building_spans,
+                    kit_tiles,
+                ) {
+                    rejected_count = rejected_count.saturating_add(1);
                     continue;
                 }
                 let gm = cached_ground_m.get(idx).copied().flatten();
@@ -1324,7 +1380,7 @@ impl EndureKitsRenderer {
                 aabb_max,
             });
         }
-        Ok((quarters, total_bytes))
+        Ok((quarters, total_bytes, rejected_count))
     }
 
     pub fn set_instanced_batch(&mut self, batch_key: String, asset_id: String, instances: Vec<EndureInstanceInput>) -> Result<(), String> {
@@ -1333,16 +1389,16 @@ impl EndureKitsRenderer {
             return Ok(());
         }
         let lod1_asset_id = format!("{asset_id}_lod1");
-        let mesh_radius_m = self
+        let (mesh_radius_m, local_radius_xz_m) = self
             .instanced_meshes
             .get(&asset_id)
             .and_then(|&slot| self.instanced_mesh_slots.get(slot))
-            .map_or(8.0, |m| {
+            .map_or((8.0, 0.0_f32), |m| {
                 let (mn, mx) = m.local_aabb;
                 let rx = f64::from(mn[0].abs().max(mx[0].abs()));
                 let ry = f64::from(mn[1].abs().max(mx[1].abs()));
                 let rz = f64::from(mn[2].abs().max(mx[2].abs()));
-                (rx * rx + ry * ry + rz * rz).sqrt()
+                ((rx * rx + ry * ry + rz * rz).sqrt(), m.local_radius_xz_m)
             });
         let raw_max_draw_m = instances.iter().map(resolve_prop_max_distance_m).fold(0.0_f64, f64::max);
         let parsed_tile = parse_tile_prop_key(&batch_key);
@@ -1364,11 +1420,12 @@ impl EndureKitsRenderer {
                 compute_batch_bounds(&sorted_inputs, mesh_radius_m);
             let (tile_lat, tile_lng) = tile_center_geo(tile.0, tile.1, tile.2);
             let cached_ground_m = vec![None; sorted_inputs.len()];
-            let (quarters, q_bytes) = Self::build_tile_prop_quarters(
+            let (quarters, q_bytes, rejected_by_building_clearance) = Self::build_tile_prop_quarters(
                 &self.device,
                 &self.prop_instances_layout,
                 &batch_key,
-                tile,
+                &asset_id,
+                local_radius_xz_m,
                 tile_lat,
                 tile_lng,
                 &sorted_inputs,
@@ -1403,8 +1460,14 @@ impl EndureKitsRenderer {
                     built_footprints_version: 0,
                     built_building_version: self.kit_buildings_version,
                     built_relief_sig: 0,
+                    built_local_radius_bits: local_radius_xz_m.to_bits(),
                     byte_size: q_bytes,
                 }),
+                suppressed_mask: Vec::new(),
+                suppressed_footprints_version: 0,
+                suppressed_building_version: self.kit_buildings_version,
+                suppressed_local_radius_bits: local_radius_xz_m.to_bits(),
+                rejected_by_building_clearance,
                 capacity: 0,
                 active_count: 0,
                 max_draw_distance_m,
@@ -1432,6 +1495,16 @@ impl EndureKitsRenderer {
         let (center_lng, center_lat, center_elev_m, bounding_radius_m, half_elev_span_m, max_draw_distance_m, has_relative_to_ground) =
             compute_batch_bounds(&instances, mesh_radius_m);
         let cached_ground_m = vec![None; instances.len()];
+        let mut suppressed_mask = Vec::with_capacity(instances.len());
+        let rejected_by_building_clearance = Self::rebuild_non_tile_suppression_mask(
+            &asset_id,
+            local_radius_xz_m,
+            &instances,
+            &[],
+            &[],
+            &self.kit_tiles,
+            &mut suppressed_mask,
+        );
         let slot = self.instanced_batch_slots.insert(InstancedBatch {
             asset_id,
             lod1_asset_id,
@@ -1441,6 +1514,11 @@ impl EndureKitsRenderer {
             instance_buffer: Some(instance_buffer),
             instance_group: Some(instance_group),
             tile_prop: None,
+            suppressed_mask,
+            suppressed_footprints_version: 0,
+            suppressed_building_version: self.kit_buildings_version,
+            suppressed_local_radius_bits: local_radius_xz_m.to_bits(),
+            rejected_by_building_clearance,
             capacity,
             active_count: 0,
             max_draw_distance_m,
@@ -1525,6 +1603,10 @@ impl EndureKitsRenderer {
 
     pub fn shared_instanced_texture_count(&self) -> u32 {
         self.shared_prop_textures.len() as u32
+    }
+
+    pub fn rejected_by_building_clearance_count(&self) -> u32 {
+        self.instanced_batch_slots.values().map(|b| b.rejected_by_building_clearance).sum()
     }
 
     #[allow(dead_code)]
@@ -1617,7 +1699,7 @@ impl EndureKitsRenderer {
         relief: EndureReliefFrame,
         footprints: &[ArchiveModelFootprint],
         footprints_version: u64,
-        proc_building_spans: &[(Option<T>, f64, f64, &[EndureKitBuildingPickSpan])],
+        proc_building_spans: &[(Option<BuildingSpanBounds>, &[EndureKitBuildingPickSpan])],
         proc_buildings_version: u64,
         caster_hashes: &mut [std::collections::hash_map::DefaultHasher; 2],
         has_casters: &mut [bool; 2],
@@ -1737,10 +1819,13 @@ impl EndureKitsRenderer {
         for (batch_key, &batch_slot) in &self.instanced_batches {
             let Some(batch) = self.instanced_batch_slots.get_mut(batch_slot) else { continue };
             batch.active_detail_level = detail_level;
-            let lod0_mesh = self
+            let lod0_mesh_info = self
                 .instanced_meshes
                 .get(&batch.asset_id)
-                .and_then(|&s| self.instanced_mesh_slots.get(s).map(|m| (s, m.index_count, m.tex_sort_id)));
+                .and_then(|&s| self.instanced_mesh_slots.get(s).map(|m| (s, m.index_count, m.tex_sort_id, m.local_radius_xz_m)));
+            let local_radius_xz_m = lod0_mesh_info.map_or(0.0_f32, |(_, _, _, r)| r);
+            let local_radius_bits = local_radius_xz_m.to_bits();
+            let lod0_mesh = lod0_mesh_info.map(|(s, ic, ts, _)| (s, ic, ts));
             let lod1_mesh = self
                 .instanced_meshes
                 .get(&batch.lod1_asset_id)
@@ -1757,13 +1842,15 @@ impl EndureKitsRenderer {
                 let needs_relief = batch.has_relative_to_ground && tp.built_relief_sig != relief_sig;
                 if tp.built_footprints_version != footprints_version
                     || tp.built_building_version != combined_building_ver
+                    || tp.built_local_radius_bits != local_radius_bits
                     || needs_relief
                 {
-                    let (new_quarters, q_bytes) = Self::build_tile_prop_quarters(
+                    let (new_quarters, q_bytes, rejected_count) = Self::build_tile_prop_quarters(
                         &self.device,
                         &self.prop_instances_layout,
                         batch_key,
-                        tp.tile,
+                        &batch.asset_id,
+                        local_radius_xz_m,
                         tp.tile_lat,
                         tp.tile_lng,
                         &batch.inputs,
@@ -1779,8 +1866,10 @@ impl EndureKitsRenderer {
                     tp.built_footprints_version = footprints_version;
                     tp.built_building_version = combined_building_ver;
                     tp.built_relief_sig = relief_sig;
+                    tp.built_local_radius_bits = local_radius_bits;
                     tp.byte_size = q_bytes;
                     batch.byte_size = q_bytes;
+                    batch.rejected_by_building_clearance = rejected_count;
                     self.instanced_batch_rebuilds_total += 1;
                 }
 
@@ -1918,6 +2007,24 @@ impl EndureKitsRenderer {
                 continue;
             }
 
+            if batch.suppressed_footprints_version != footprints_version
+                || batch.suppressed_building_version != combined_building_ver
+                || batch.suppressed_local_radius_bits != local_radius_bits
+            {
+                batch.rejected_by_building_clearance = Self::rebuild_non_tile_suppression_mask(
+                    &batch.asset_id,
+                    local_radius_xz_m,
+                    &batch.inputs,
+                    footprints,
+                    proc_building_spans,
+                    &self.kit_tiles,
+                    &mut batch.suppressed_mask,
+                );
+                batch.suppressed_footprints_version = footprints_version;
+                batch.suppressed_building_version = combined_building_ver;
+                batch.suppressed_local_radius_bits = local_radius_bits;
+            }
+
             let share = prop_density_share(batch.max_draw_distance_m, context.planning_zoom);
             let prefix_len = prop_thinned_count(batch.inputs.len(), share);
             if prefix_len == 0 {
@@ -1950,11 +2057,8 @@ impl EndureKitsRenderer {
             self.instance_scratch.clear();
             let mut active = 0u32;
             for (idx, inst) in batch.inputs[..prefix_len].iter().enumerate() {
-                if !footprints.is_empty() && (inst.flags & ENDURE_FLAG_LANDMARK) == 0 {
-                    let [nx, ny] = world_mercator(inst.lat.to_radians(), inst.lng.to_radians());
-                    if footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, inst.elev_m)) {
-                        continue;
-                    }
+                if batch.suppressed_mask.get(idx).copied().unwrap_or(false) {
+                    continue;
                 }
                 let ground_m = batch.cached_ground_m.get(idx).copied().flatten();
                 let (model, pos, _) = instance_world_matrix_with_ground(inst, ground_m, flat, relief);
@@ -2295,6 +2399,7 @@ impl EndureKitsRenderer {
         planning_zoom: f64,
         meters_per_unit: f64,
         footprints: &[ArchiveModelFootprint],
+        proc_building_spans: &[(Option<BuildingSpanBounds>, &[EndureKitBuildingPickSpan])],
     ) -> Option<(f64, EndurePickResult)> {
         let mut best: Option<(f64, EndurePickResult)> = None;
         for (batch_key, &batch_slot) in &self.instanced_batches {
@@ -2333,11 +2438,16 @@ impl EndureKitsRenderer {
             for range in ranges {
                 for idx in range {
                     let inst = &batch.inputs[idx];
-                    if !footprints.is_empty() && (inst.flags & ENDURE_FLAG_LANDMARK) == 0 {
-                        let [nx, ny] = world_mercator(inst.lat.to_radians(), inst.lng.to_radians());
-                        if footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, inst.elev_m)) {
-                            continue;
-                        }
+                    if Self::is_suppressed_by_building_clearance(
+                        &batch.asset_id,
+                        mesh.local_radius_xz_m,
+                        inst,
+                        batch.tile_prop.is_some(),
+                        footprints,
+                        proc_building_spans,
+                        &self.kit_tiles,
+                    ) {
+                        continue;
                     }
                     let ground_m = batch.cached_ground_m.get(idx).copied().flatten();
                     let (model, _, _) = instance_world_matrix_with_ground(inst, ground_m, flat, relief);
@@ -2559,5 +2669,115 @@ mod tests {
         let far_max = [900.0f32, 40.0, 15.0];
         assert!(!tile_aabb_within_xy_distance([0.0, 0.0, 50.0], far_min, far_max, 600.0));
         assert!(tile_aabb_within_xy_distance([200.0, 0.0, 50.0], far_min, far_max, 600.0));
+    }
+
+    fn geo_offset_east_north(origin_lat: f64, origin_lng: f64, east_m: f64, north_m: f64) -> (f64, f64) {
+        let limit = max_mercator_latitude();
+        let o_lat_rad = origin_lat.to_radians().clamp(-limit, limit);
+        let [o_nx, o_ny] = world_mercator(o_lat_rad, origin_lng.to_radians());
+        let m_per_norm = 40_075_016.686 * o_lat_rad.cos().abs().max(1e-6);
+        let nx = o_nx + east_m / m_per_norm;
+        let ny = o_ny - north_m / m_per_norm;
+        let lat = map_geo::projection::latitude_from_normalized_world_y(ny).to_degrees();
+        let lng = map_geo::projection::longitude_from_normalized_world_x(nx).to_degrees();
+        (lat, lng)
+    }
+
+    #[test]
+    fn foliage_crown_radius_clearance_covers_procedural_kit_archive_nontile_furniture_and_landmarks() {
+        use super::super::geometry::is_instance_suppressed_by_building_clearance;
+
+        let (tile_lat, tile_lng) = tile_center_geo(15, 5269, 12708);
+        let proc_span = EndureKitBuildingPickSpan {
+            osm_id: 1001,
+            seed: 1.0,
+            min_x: -10.0,
+            min_y: -10.0,
+            min_z: 0.0,
+            max_x: 10.0,
+            max_y: 10.0,
+            max_z: 20.0,
+        };
+        let (kit_lat, kit_lng) = tile_center_geo(15, 5268, 12708);
+        let kit_span = EndureKitBuildingPickSpan {
+            osm_id: 2002,
+            seed: 2.0,
+            min_x: -8.0,
+            min_y: -8.0,
+            min_z: 0.0,
+            max_x: 8.0,
+            max_y: 8.0,
+            max_z: 16.0,
+        };
+        let (arc_min_lat, arc_min_lng) = geo_offset_east_north(tile_lat, tile_lng, -5.0, 55.0);
+        let (arc_max_lat, arc_max_lng) = geo_offset_east_north(tile_lat, tile_lng, 5.0, 65.0);
+        let [anx0, any1] = world_mercator(arc_min_lat.to_radians(), arc_min_lng.to_radians());
+        let [anx1, any0] = world_mercator(arc_max_lat.to_radians(), arc_max_lng.to_radians());
+        let archive_fp = ArchiveModelFootprint {
+            min_x: anx0.min(anx1),
+            min_y: any0.min(any1),
+            max_x: anx0.max(anx1),
+            max_y: any0.max(any1),
+            min_z_m: 0.0,
+            max_z_m: 40.0,
+        };
+
+        let tree_verts: [f32; 27] = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+            4.0, 0.0, 8.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0,
+            0.0, -4.0, 8.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0,
+        ];
+        let local_r = compute_vertex_horizontal_radius_xy(&tree_verts, ENDURE_KIT_VERTEX_FLOATS);
+        assert!((local_r - 4.0).abs() < 1e-5);
+        assert!(is_endure_foliage_asset_id("h4bp_tree_oak_m_flat"));
+        assert!(is_endure_foliage_asset_id("tp_palm_tall"));
+        assert!(is_endure_foliage_asset_id("bush_round"));
+        assert!(is_endure_foliage_asset_id("shrub_01"));
+        assert!(is_endure_foliage_asset_id("cactus_saguaro"));
+        assert!(!is_endure_foliage_asset_id("wisl_53_table"));
+        assert!((prop_building_clearance_radius_m("h4bp_tree_oak_m_flat", local_r, [1.0, 1.0, 1.0]) - 4.0).abs() < 1e-5);
+        assert_eq!(prop_building_clearance_radius_m("wisl_53_table", 1.2, [1.0, 1.0, 1.0]), 0.0);
+
+        let proc_bounds = compute_building_span_bounds(tile_lat, tile_lng, std::slice::from_ref(&proc_span));
+        let kit_bounds = compute_building_span_bounds(kit_lat, kit_lng, std::slice::from_ref(&kit_span));
+        let proc_sources = [(proc_bounds, std::slice::from_ref(&proc_span))];
+        let kit_sources = [(kit_bounds, std::slice::from_ref(&kit_span))];
+        let both_sources = [
+            (proc_bounds, std::slice::from_ref(&proc_span)),
+            (kit_bounds, std::slice::from_ref(&kit_span)),
+        ];
+
+        // 1. Tree trunk 2.0 m outside procedural building & crown_r = 4.0 m -> SUPPRESSED
+        let (lat_2m, lng_2m) = geo_offset_east_north(tile_lat, tile_lng, 12.0, 0.0);
+        let tree_2m = EndureInstanceInput { lng: lng_2m, lat: lat_2m, scale_xyz: [1.0, 1.0, 1.0], ..Default::default() };
+        assert!(is_instance_suppressed_by_building_clearance("h4bp_tree_oak_m_flat", local_r, &tree_2m, true, &[], &proc_sources));
+
+        // 2. Tree trunk 5.5 m outside procedural building & crown_r = 4.0 m -> KEPT
+        let (lat_55m, lng_55m) = geo_offset_east_north(tile_lat, tile_lng, 15.5, 0.0);
+        let tree_55m = EndureInstanceInput { lng: lng_55m, lat: lat_55m, scale_xyz: [1.0, 1.0, 1.0], ..Default::default() };
+        assert!(!is_instance_suppressed_by_building_clearance("h4bp_tree_oak_m_flat", local_r, &tree_55m, true, &[], &proc_sources));
+
+        // 3. Tree overlapping kit building span by crown radius -> SUPPRESSED
+        let (kit_tree_lat, kit_tree_lng) = geo_offset_east_north(kit_lat, kit_lng, 10.0, 0.0);
+        let tree_kit = EndureInstanceInput { lng: kit_tree_lng, lat: kit_tree_lat, scale_xyz: [1.0, 1.0, 1.0], ..Default::default() };
+        assert!(is_instance_suppressed_by_building_clearance("h4bp_tree_oak_m_flat", local_r, &tree_kit, true, &[], &kit_sources));
+
+        // 4. Tree overlapping archive model / landmark footprint by crown radius -> SUPPRESSED
+        let (arc_tree_lat, arc_tree_lng) = geo_offset_east_north(tile_lat, tile_lng, 7.0, 60.0);
+        let tree_arc = EndureInstanceInput { lng: arc_tree_lng, lat: arc_tree_lat, scale_xyz: [1.0, 1.0, 1.0], ..Default::default() };
+        assert!(is_instance_suppressed_by_building_clearance("h4bp_tree_oak_m_flat", local_r, &tree_arc, true, &[archive_fp], &[]));
+
+        // 5. Non-tile `prop_*` tree batch overlapping procedural building -> SUPPRESSED
+        assert!(is_instance_suppressed_by_building_clearance("h4bp_tree_oak_m_flat", local_r, &tree_2m, false, &[], &both_sources));
+
+        // 6. Café table (`wisl_53_table`, non-foliage) 0.7 m from building wall -> NOT SUPPRESSED
+        let (table_lat, table_lng) = geo_offset_east_north(tile_lat, tile_lng, 10.7, 0.0);
+        let cafe_table = EndureInstanceInput { lng: table_lng, lat: table_lat, scale_xyz: [1.0, 1.0, 1.0], ..Default::default() };
+        assert!(!is_instance_suppressed_by_building_clearance("wisl_53_table", 1.2, &cafe_table, true, &[archive_fp], &both_sources));
+        assert!(!is_instance_suppressed_by_building_clearance("wisl_53_table", 1.2, &cafe_table, false, &[archive_fp], &both_sources));
+
+        // 7. Landmark (`ENDURE_FLAG_LANDMARK`) -> NEVER SUPPRESSED
+        let landmark = EndureInstanceInput { lng: tile_lng, lat: tile_lat, flags: ENDURE_FLAG_LANDMARK, scale_xyz: [1.0, 1.0, 1.0], ..Default::default() };
+        assert!(!is_instance_suppressed_by_building_clearance("h4bp_tree_oak_m_flat", local_r, &landmark, true, &[archive_fp], &both_sources));
     }
 }

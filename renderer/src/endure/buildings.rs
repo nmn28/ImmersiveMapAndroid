@@ -292,6 +292,7 @@ struct ProceduralBuildingTile {
     cached_lift_max_m: f32,
     /// Per-building pick spans (`osm_id`, `seed`, local AABB).
     building_spans: Vec<EndureKitBuildingPickSpan>,
+    span_bounds: Option<super::geometry::BuildingSpanBounds>,
     /// Retained CPU geometry for exact Möller–Trumbore triangle ray picking.
     cpu_vertices: Vec<f32>,
     cpu_opaque_indices: Vec<u32>,
@@ -507,7 +508,9 @@ impl EndureWorldSubsystem {
             if !vertices.is_empty() {
                 validate_procedural_building_buffer(vertices, opaque_indices, contact_indices)?;
             }
-            self.building_tiles.remove(&key);
+            if self.building_tiles.remove(&key).is_some() {
+                self.proc_buildings_version = self.proc_buildings_version.wrapping_add(1);
+            }
             self.sync_procedural_covered_tiles();
             return Ok(());
         }
@@ -549,6 +552,7 @@ impl EndureWorldSubsystem {
             + ENDURE_BUILDING_TILE_BYTES
             + ENDURE_BUILDING_RELIEF_UNIFORM_BYTES;
         let local_aabb = compute_vertex_aabb(vertices, ENDURE_BUILDING_VERTEX_FLOATS);
+        let span_bounds = super::geometry::compute_building_span_bounds(tile_lat, tile_lng, &building_spans);
         let anchor_len = (building_anchors.len() / 6) * 6;
         let parsed_tile = parse_endure_tile_key(&key);
 
@@ -577,6 +581,7 @@ impl EndureWorldSubsystem {
                 cached_lift_min_m: 0.0,
                 cached_lift_max_m: 0.0,
                 building_spans,
+                span_bounds,
                 cpu_vertices: vertices.to_vec(),
                 cpu_opaque_indices: opaque_indices.to_vec(),
             },
@@ -901,6 +906,9 @@ impl EndureWorldSubsystem {
     }
 
     pub fn clear(&mut self) {
+        if !self.building_tiles.is_empty() {
+            self.proc_buildings_version = self.proc_buildings_version.wrapping_add(1);
+        }
         self.building_tiles.clear();
         self.kit_pick_tiles.clear();
         self.explicit_procedural_covered.clear();
@@ -923,6 +931,12 @@ impl EndureWorldSubsystem {
     /// Current archive model footprints snapshot (from `ModelTilesSubsystem`).
     pub fn active_model_footprints(&self) -> Vec<ArchiveModelFootprint> {
         self.replaced.lock().expect("the replaced buildings").model_footprints.clone()
+    }
+
+    /// Total instanced prop/tree instances currently suppressed by procedural, kit, or archive
+    /// building clearance across all resident batches (static tile-prop + non-tile).
+    pub fn rejected_by_building_clearance_count(&self) -> u32 {
+        self.kits.rejected_by_building_clearance_count()
     }
 
     fn evict_lru(&mut self, protected_key: &str, budget: u64) {
@@ -1018,7 +1032,13 @@ impl EndureWorldSubsystem {
 
         // 1. Instanced environmental props.
         let footprints = self.replaced.lock().expect("the replaced buildings").model_footprints.clone();
-        if let Some((t, res)) = self.kits.pick_props(ray_origin, ray_dir, &cam.flat, relief, cam.planning_zoom, meters_per_unit, &footprints) {
+        let proc_spans: Vec<(Option<super::geometry::BuildingSpanBounds>, &[EndureKitBuildingPickSpan])> = self
+            .building_tiles
+            .values()
+            .filter(|t| t.span_bounds.is_some())
+            .map(|t| (t.span_bounds, t.building_spans.as_slice()))
+            .collect();
+        if let Some((t, res)) = self.kits.pick_props(ray_origin, ray_dir, &cam.flat, relief, cam.planning_zoom, meters_per_unit, &footprints, &proc_spans) {
             consider_solid(t, res);
         }
 
@@ -1467,11 +1487,11 @@ impl RenderSubsystem for EndureWorldSubsystem {
             let rb = self.replaced.lock().expect("the replaced buildings");
             (rb.model_footprints.clone(), rb.footprints_version)
         };
-        let proc_spans: Vec<(Option<T>, f64, f64, &[EndureKitBuildingPickSpan])> = self
+        let proc_spans: Vec<(Option<super::geometry::BuildingSpanBounds>, &[EndureKitBuildingPickSpan])> = self
             .building_tiles
             .values()
-            .filter(|t| !t.building_spans.is_empty())
-            .map(|t| (t.parsed_tile, t.tile_lat, t.tile_lng, t.building_spans.as_slice()))
+            .filter(|t| t.span_bounds.is_some())
+            .map(|t| (t.span_bounds, t.building_spans.as_slice()))
             .collect();
         self.kits.update(
             context,

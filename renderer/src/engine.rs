@@ -1974,6 +1974,12 @@ impl MapEngine {
         self.endure.as_ref().map_or(0, EndureWorldSubsystem::shared_instanced_texture_count)
     }
 
+    /// Total instanced prop/tree instances currently suppressed by procedural, kit, or archive
+    /// building clearance across all resident batches (static tile-prop + non-tile).
+    pub fn endure_rejected_by_building_clearance_count(&self) -> u32 {
+        self.endure.as_ref().map_or(0, EndureWorldSubsystem::rejected_by_building_clearance_count)
+    }
+
     /// Returns `true` when ambient animated effects (water, weather, wind sway, routes, location pulse) are active.
     pub fn has_ambient_animation(&self) -> bool {
         self.endure.as_ref().is_some_and(EndureWorldSubsystem::has_ambient_animation)
