@@ -293,14 +293,29 @@ impl Image {
 
     /// A depth, with a stencil where the format has one, that lives in the
     /// tile memory of the pass that clears it. A later subpass may read the
-    /// depth at its own pixel with `is_read`.
+    /// depth at its own pixel with `is_read`. When `sampled` is true, keeps
+    /// device-local storage and `SAMPLED` usage so post-world passes (such as
+    /// `endure-lights.wgsl`) can read the resolved depth texture.
     pub fn transient_depth(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, samples: vk::SampleCountFlags, is_read: bool) -> Result<Image, VulkanError> {
-        let mut usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
+        Self::depth_attachment(device, name, format, width, height, samples, is_read, false)
+    }
+
+    pub fn depth_attachment(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, samples: vk::SampleCountFlags, is_read: bool, sampled: bool) -> Result<Image, VulkanError> {
+        let mut usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        if sampled {
+            usage |= vk::ImageUsageFlags::SAMPLED;
+        } else {
+            usage |= vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
+        }
         if is_read {
             usage |= vk::ImageUsageFlags::INPUT_ATTACHMENT;
         }
         let own = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-        Image::new(device, name, format, width, height, usage, vk::ImageViewType::TYPE_2D, samples, &[own | vk::MemoryPropertyFlags::LAZILY_ALLOCATED, own])
+        if sampled {
+            Image::new(device, name, format, width, height, usage, vk::ImageViewType::TYPE_2D, samples, &[own])
+        } else {
+            Image::new(device, name, format, width, height, usage, vk::ImageViewType::TYPE_2D, samples, &[own | vk::MemoryPropertyFlags::LAZILY_ALLOCATED, own])
+        }
     }
 
     /// The samples of a picture, which live in the tile memory of the pass

@@ -67,7 +67,8 @@ pub use types::{
     ENDURE_FLAG_WIND_ENABLED, ENDURE_INSTANCE_BYTES, ENDURE_KIT_CAMERA_BYTES,
     ENDURE_KIT_TILE_INSTANCE_FLOATS, ENDURE_KIT_TILE_INSTANCE_STRIDE, ENDURE_KIT_TILE_SLOT_BYTES,
     ENDURE_KIT_TILE_VERTEX_FLOATS, ENDURE_KIT_TILE_VERTEX_STRIDE, ENDURE_KIT_VERTEX_FLOATS,
-    ENDURE_KIT_VERTEX_STRIDE, ENDURE_OVERLAY_CAMERA_BYTES, ENDURE_POST_UNIFORM_BYTES,
+    ENDURE_KIT_VERTEX_STRIDE, ENDURE_LIGHT_CAMERA_BYTES, ENDURE_LIGHT_INSTANCE_STRIDE,
+    ENDURE_OVERLAY_CAMERA_BYTES, ENDURE_POST_UNIFORM_BYTES,
     ENDURE_SURFACE_RELIEF_UNIFORM_BYTES, ENDURE_WATER_CAMERA_BYTES, ENDURE_WATER_VERTEX_FLOATS,
     ENDURE_WATER_VERTEX_STRIDE, ENDURE_WEATHER_CAMERA_BYTES, EndureBuildingStats, EndureCircle2D,
     EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats, EndureInstanceInput,
@@ -104,7 +105,7 @@ mod tests {
         assert_wgsl_struct_size("endure/endure-buildings.wgsl", "EndureReliefLiftUniform", ENDURE_BUILDING_RELIEF_UNIFORM_BYTES);
         assert_wgsl_struct_size("endure/endure-buildings.wgsl", "EndureEnvironmentUniform", ENDURE_ENVIRONMENT_UNIFORM_BYTES);
 
-        assert_wgsl_struct_size("endure/endure-kit-tiles.wgsl", "EndureBuildingCamera", ENDURE_KIT_CAMERA_BYTES);
+        assert_wgsl_struct_size("endure/endure-kit-tiles.wgsl", "EndureKitCamera", ENDURE_KIT_CAMERA_BYTES);
         assert_wgsl_struct_size("endure/endure-kit-tiles.wgsl", "EndureKitTile", ENDURE_BUILDING_TILE_BYTES);
         assert_wgsl_struct_size("endure/endure-kit-tiles.wgsl", "EndureKitReliefUniform", ENDURE_SURFACE_RELIEF_UNIFORM_BYTES);
 
@@ -122,6 +123,7 @@ mod tests {
         assert_wgsl_struct_size("endure/endure-2d-overlays.wgsl", "Overlay2DUniforms", 80);
         assert_wgsl_struct_size("endure/endure-raster-overlay.wgsl", "RasterOverlayUniforms", 80);
         assert_wgsl_struct_size("endure/endure-post.wgsl", "EndurePostUniform", ENDURE_POST_UNIFORM_BYTES);
+        assert_wgsl_struct_size("endure/endure-lights.wgsl", "EndureLightCamera", ENDURE_LIGHT_CAMERA_BYTES);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::tiles::hidden_buildings::{ArchiveModelFootprint, SharedReplacedBuildi
 use crate::tiles::pipelines::stencil;
 use crate::tiles::subsystem::SharedCasters;
 use crate::vulkan::image::LevelTexels;
-use crate::vulkan::passes::{FramePass, Subpass};
+use crate::vulkan::passes::{FramePass, ReflectionTargets, Subpass};
 use crate::vulkan::pipeline::{Blend, Color, Cull, DepthTest, VertexBuffer};
 use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, PipelineDescription, Resource, Sampler, VulkanError};
@@ -47,11 +47,11 @@ use super::picking::{
 use super::types::{
     ENDURE_BUILDING_CAMERA_BYTES, ENDURE_BUILDING_RELIEF_UNIFORM_BYTES, ENDURE_BUILDING_TILE_BYTES,
     ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE, ENDURE_ENVIRONMENT_UNIFORM_BYTES,
-    EndureBuildingStats, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig,
-    EndureGpuStats, EndureInstanceInput, EndureKitBuildingPickSpan, EndureMvtRouteHit,
-    EndureOverlayVolume, EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D,
-    EndurePolyline2D, EndureVector2DHit, EndureWeatherConfig, KIT_MAX_DRAW_DISTANCE_METRES,
-    KIT_MINIMUM_ZOOM, KitTileRange, string_id_to_u64,
+    ENDURE_LIGHT_CAMERA_BYTES, EndureBuildingStats, EndureCircle2D, EndureDrapedRoute,
+    EndureEnvironmentConfig, EndureGpuStats, EndureInstanceInput, EndureKitBuildingPickSpan,
+    EndureMvtRouteHit, EndureOverlayVolume, EndurePickKind, EndurePickResult, EndurePin2D,
+    EndurePolygon2D, EndurePolyline2D, EndureVector2DHit, EndureWeatherConfig,
+    KIT_MAX_DRAW_DISTANCE_METRES, KIT_MINIMUM_ZOOM, KitTileRange, string_id_to_u64,
 };
 use super::water::EndureWaterRenderer;
 use super::weather::EndureWeatherRenderer;
@@ -157,14 +157,44 @@ fn u32_slice_as_bytes(slice: &[u32]) -> Vec<u8> {
     out
 }
 
-fn pack_building_camera(pv: &[f32; 16], eye: [f64; 3], meters_per_unit: f32, light_pv: &[f64; 16]) -> [u8; ENDURE_BUILDING_CAMERA_BYTES as usize] {
+fn pack_building_camera(pv: &[f32; 16], eye: [f64; 3], meters_per_unit: f32, light_pv: &[f64; 16], clip_plane: [f32; 4]) -> [u8; ENDURE_BUILDING_CAMERA_BYTES as usize] {
     let mut out = [0u8; ENDURE_BUILDING_CAMERA_BYTES as usize];
-    let mut floats = [0.0f32; 36];
+    let mut floats = [0.0f32; 40];
     floats[0..16].copy_from_slice(pv);
     floats[16..20].copy_from_slice(&[eye[0] as f32, eye[1] as f32, eye[2] as f32, meters_per_unit]);
     for (dst, &src) in floats[20..36].iter_mut().zip(light_pv.iter()) {
         *dst = src as f32;
     }
+    floats[36..40].copy_from_slice(&clip_plane);
+    for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
+        *chunk = v.to_le_bytes();
+    }
+    out
+}
+
+fn pack_light_camera(
+    pv: &[f32; 16],
+    eye: [f64; 3],
+    meters_per_unit: f32,
+    cam_right: [f32; 3],
+    tan_fov_x: f32,
+    cam_up: [f32; 3],
+    tan_fov_y: f32,
+    cam_fwd: [f32; 3],
+    near: f32,
+    far: f32,
+    width: f32,
+    height: f32,
+    night: f32,
+) -> [u8; ENDURE_LIGHT_CAMERA_BYTES as usize] {
+    let mut floats = [0.0f32; 36];
+    floats[0..16].copy_from_slice(pv);
+    floats[16..20].copy_from_slice(&[eye[0] as f32, eye[1] as f32, eye[2] as f32, meters_per_unit]);
+    floats[20..24].copy_from_slice(&[cam_right[0], cam_right[1], cam_right[2], tan_fov_x]);
+    floats[24..28].copy_from_slice(&[cam_up[0], cam_up[1], cam_up[2], tan_fov_y]);
+    floats[28..32].copy_from_slice(&[cam_fwd[0], cam_fwd[1], cam_fwd[2], near]);
+    floats[32..36].copy_from_slice(&[far, width, height, night]);
+    let mut out = [0u8; ENDURE_LIGHT_CAMERA_BYTES as usize];
     for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
         *chunk = v.to_le_bytes();
     }
@@ -195,12 +225,25 @@ fn pack_relief_lift_uniform(frame: [f32; 4], displacement_subrect: [f32; 4]) -> 
 
 struct BuildingPipelines {
     opaque: Pipeline,
+    opaque_day: Pipeline,
+    opaque_night: Pipeline,
+    refl_opaque: Pipeline,
+    refl_day: Pipeline,
+    refl_night: Pipeline,
     contact: Pipeline,
     caster: Pipeline,
 }
 
 impl BuildingPipelines {
-    fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, camera_layout: &GroupLayout, tile_layout: &GroupLayout, relief_layout: &GroupLayout) -> Result<Self, VulkanError> {
+    fn new(
+        device: &Arc<Device>,
+        pass: &FramePass,
+        caster_pass: &FramePass,
+        reflection_pass: &FramePass,
+        camera_layout: &GroupLayout,
+        tile_layout: &GroupLayout,
+        relief_layout: &GroupLayout,
+    ) -> Result<Self, VulkanError> {
         let source = map_shaders::module(BUILDINGS_SHADER).expect("map-shaders has endure/endure-buildings.wgsl");
         let shader = Shader::new("endure buildings", &source)?;
         let vertex = VertexBuffer {
@@ -236,6 +279,16 @@ impl BuildingPipelines {
             color: Color::Replaced,
             subpass: Subpass::World,
         };
+        let opaque_day_desc = PipelineDescription {
+            name: "endure buildings opaque day",
+            constants: &[("kDayOnly", 1.0)],
+            ..opaque_desc
+        };
+        let opaque_night_desc = PipelineDescription {
+            name: "endure buildings opaque night",
+            constants: &[("kNightOnly", 1.0)],
+            ..opaque_desc
+        };
         let contact_desc = PipelineDescription {
             name: "endure buildings contact",
             vertex: "vs_contact",
@@ -246,7 +299,23 @@ impl BuildingPipelines {
             color: Color::Blended(Blend::OVER),
             ..opaque_desc
         };
-        let mut world = Pipeline::all(device, pass, &[opaque_desc, contact_desc])?.into_iter();
+        let mut world = Pipeline::all(device, pass, &[opaque_desc, opaque_day_desc, opaque_night_desc, contact_desc])?.into_iter();
+        let refl_base = PipelineDescription {
+            name: "endure buildings refl",
+            stencil: None,
+            ..opaque_desc
+        };
+        let refl_day_desc = PipelineDescription {
+            name: "endure buildings refl day",
+            constants: &[("kDayOnly", 1.0)],
+            ..refl_base
+        };
+        let refl_night_desc = PipelineDescription {
+            name: "endure buildings refl night",
+            constants: &[("kNightOnly", 1.0)],
+            ..refl_base
+        };
+        let mut refl = Pipeline::all(device, reflection_pass, &[refl_base, refl_day_desc, refl_night_desc])?.into_iter();
         let caster = Pipeline::new(
             device,
             caster_pass,
@@ -262,7 +331,16 @@ impl BuildingPipelines {
                 ..opaque_desc
             },
         )?;
-        Ok(Self { opaque: world.next().expect("opaque"), contact: world.next().expect("contact"), caster })
+        Ok(Self {
+            opaque: world.next().expect("opaque"),
+            opaque_day: world.next().expect("opaque_day"),
+            opaque_night: world.next().expect("opaque_night"),
+            refl_opaque: refl.next().expect("refl_opaque"),
+            refl_day: refl.next().expect("refl_day"),
+            refl_night: refl.next().expect("refl_night"),
+            contact: world.next().expect("contact"),
+            caster,
+        })
     }
 }
 
@@ -331,7 +409,11 @@ pub struct EndureWorldSubsystem {
     camera_world_buffer: Buffer,
     camera_near_buffer: Buffer,
     camera_far_buffer: Buffer,
+    camera_refl_buffer: Buffer,
     env_buffer: Buffer,
+    shadow_uniform: Buffer,
+    shadow_map: Image,
+    shadow_sampler: Sampler,
     palette_image: Image,
     facade_image: Image,
     palette_sampler: Sampler,
@@ -341,6 +423,14 @@ pub struct EndureWorldSubsystem {
     camera_world_group: Group,
     camera_near_group: Group,
     camera_far_group: Group,
+    camera_refl_group: Group,
+    reflection_pass: FramePass,
+    reflection_format: vk::Format,
+    reflection_targets: Option<ReflectionTargets>,
+    water_reflection_active: bool,
+    refl_drawn_keys: Vec<String>,
+    lamp_light_camera_bytes: Option<[u8; ENDURE_LIGHT_CAMERA_BYTES as usize]>,
+    lamp_light_instances: Vec<[f32; 8]>,
     building_textures_bytes: u64,
     env: EndureEnvironmentConfig,
     building_tiles: HashMap<String, ProceduralBuildingTile>,
@@ -364,15 +454,40 @@ pub struct EndureWorldSubsystem {
 }
 
 impl EndureWorldSubsystem {
-    pub fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, casters: SharedCasters, replaced: SharedReplacedBuildings) -> Result<Self, VulkanError> {
-        let camera_layout = GroupLayout::new(device, "endure building camera", &[Binding::Uniform, Binding::Uniform, Binding::Image, Binding::Image, Binding::Sampler, Binding::Sampler])?;
+    pub fn new(
+        device: &Arc<Device>,
+        pass: &FramePass,
+        caster_pass: &FramePass,
+        format: vk::Format,
+        shadow_uniform: Buffer,
+        initial_shadow_map: &Image,
+        casters: SharedCasters,
+        replaced: SharedReplacedBuildings,
+    ) -> Result<Self, VulkanError> {
+        let reflection_pass = FramePass::reflection(device, format)?;
+        let camera_layout = GroupLayout::new(
+            device,
+            "endure building camera",
+            &[
+                Binding::Uniform,
+                Binding::Uniform,
+                Binding::Image,
+                Binding::Image,
+                Binding::Sampler,
+                Binding::Sampler,
+                Binding::Uniform,
+                Binding::Image,
+                Binding::Sampler,
+            ],
+        )?;
         let tile_layout = GroupLayout::new(device, "endure building tile", &[Binding::Uniform])?;
         let relief_layout = GroupLayout::new(device, "endure building relief", &[Binding::Storage, Binding::Uniform, Binding::Image, Binding::Sampler])?;
-        let pipelines = BuildingPipelines::new(device, pass, caster_pass, &camera_layout, &tile_layout, &relief_layout)?;
+        let pipelines = BuildingPipelines::new(device, pass, caster_pass, &reflection_pass, &camera_layout, &tile_layout, &relief_layout)?;
 
         let camera_world_buffer = Buffer::per_frame(device, "endure camera world", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_BUILDING_CAMERA_BYTES)?;
         let camera_near_buffer = Buffer::per_frame(device, "endure camera near", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_BUILDING_CAMERA_BYTES)?;
         let camera_far_buffer = Buffer::per_frame(device, "endure camera far", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_BUILDING_CAMERA_BYTES)?;
+        let camera_refl_buffer = Buffer::per_frame(device, "endure camera refl", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_BUILDING_CAMERA_BYTES)?;
         let env_buffer = Buffer::per_frame(device, "endure env", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_ENVIRONMENT_UNIFORM_BYTES)?;
 
         let white = [255u8, 255, 255, 255];
@@ -383,6 +498,7 @@ impl EndureWorldSubsystem {
         let palette_sampler = Sampler::nearest(device)?;
         let facade_sampler = Sampler::of_levels(device, 4)?;
         let relief_sampler = Sampler::linear(device)?;
+        let shadow_sampler = Sampler::comparison(device)?;
 
         let make_cam_group = |cam_buf: &Buffer, name: &str| -> Result<Group, VulkanError> {
             Group::new(
@@ -395,14 +511,18 @@ impl EndureWorldSubsystem {
                     Resource::Image(&facade_image),
                     Resource::Sampler(&palette_sampler),
                     Resource::Sampler(&facade_sampler),
+                    Resource::Buffer(&shadow_uniform),
+                    Resource::Image(initial_shadow_map),
+                    Resource::Sampler(&shadow_sampler),
                 ],
             )
         };
         let camera_world_group = make_cam_group(&camera_world_buffer, "endure cam world")?;
         let camera_near_group = make_cam_group(&camera_near_buffer, "endure cam near")?;
         let camera_far_group = make_cam_group(&camera_far_buffer, "endure cam far")?;
+        let camera_refl_group = make_cam_group(&camera_refl_buffer, "endure cam refl")?;
 
-        let kits = EndureKitsRenderer::new(device, pass, caster_pass, &env_buffer)?;
+        let kits = EndureKitsRenderer::new(device, pass, caster_pass, &reflection_pass, &env_buffer, &shadow_uniform, initial_shadow_map)?;
         let water = EndureWaterRenderer::new(device, pass, &env_buffer)?;
         let weather = EndureWeatherRenderer::new(device, pass, &env_buffer)?;
         let overlays = EndureOverlaysRenderer::new(device, pass, &env_buffer)?;
@@ -416,7 +536,11 @@ impl EndureWorldSubsystem {
             camera_world_buffer,
             camera_near_buffer,
             camera_far_buffer,
+            camera_refl_buffer,
             env_buffer,
+            shadow_uniform,
+            shadow_map: initial_shadow_map.clone(),
+            shadow_sampler,
             palette_image,
             facade_image,
             palette_sampler,
@@ -426,6 +550,14 @@ impl EndureWorldSubsystem {
             camera_world_group,
             camera_near_group,
             camera_far_group,
+            camera_refl_group,
+            reflection_pass,
+            reflection_format: format,
+            reflection_targets: None,
+            water_reflection_active: false,
+            refl_drawn_keys: Vec::new(),
+            lamp_light_camera_bytes: None,
+            lamp_light_instances: Vec::new(),
             building_textures_bytes: pal_b + fac_b,
             env: EndureEnvironmentConfig::default(),
             building_tiles: HashMap::new(),
@@ -460,14 +592,7 @@ impl EndureWorldSubsystem {
         self.env.highlight_seed = seed;
     }
 
-    /// Uploads procedural building palette v4 texture (sRGB, Nearest + ClampToEdge) and
-    /// facade atlas v2 texture (sRGB, straight-alpha linear mipmap chain, Linear + MipmapLinear).
-    pub fn set_procedural_building_textures(&mut self, palette_rgba: &[u8], pal_w: u32, pal_h: u32, facade_rgba: &[u8], fac_w: u32, fac_h: u32) -> Result<(), VulkanError> {
-        let (palette_image, pal_b) = upload_srgb_texture_no_mips(&self.device, "endure palette v4", palette_rgba, pal_w, pal_h)?;
-        let (facade_image, fac_b) = upload_srgb_mipmapped_texture(&self.device, "endure facade atlas v2", facade_rgba, fac_w, fac_h)?;
-        self.palette_image = palette_image;
-        self.facade_image = facade_image;
-        self.building_textures_bytes = pal_b + fac_b;
+    fn rebuild_camera_groups(&mut self) -> Result<(), VulkanError> {
         let rebuild = |cam_buf: &Buffer, name: &str| -> Result<Group, VulkanError> {
             Group::new(
                 &self.camera_layout,
@@ -479,13 +604,32 @@ impl EndureWorldSubsystem {
                     Resource::Image(&self.facade_image),
                     Resource::Sampler(&self.palette_sampler),
                     Resource::Sampler(&self.facade_sampler),
+                    Resource::Buffer(&self.shadow_uniform),
+                    Resource::Image(&self.shadow_map),
+                    Resource::Sampler(&self.shadow_sampler),
                 ],
             )
         };
         self.camera_world_group = rebuild(&self.camera_world_buffer, "endure cam world")?;
         self.camera_near_group = rebuild(&self.camera_near_buffer, "endure cam near")?;
         self.camera_far_group = rebuild(&self.camera_far_buffer, "endure cam far")?;
+        self.camera_refl_group = rebuild(&self.camera_refl_buffer, "endure cam refl")?;
         Ok(())
+    }
+
+    pub fn lamp_lights_frame(&self) -> (Option<&[u8; ENDURE_LIGHT_CAMERA_BYTES as usize]>, &[[f32; 8]]) {
+        (self.lamp_light_camera_bytes.as_ref(), &self.lamp_light_instances)
+    }
+
+    /// Uploads procedural building palette v4 texture (sRGB, Nearest + ClampToEdge) and
+    /// facade atlas v2 texture (sRGB, straight-alpha linear mipmap chain, Linear + MipmapLinear).
+    pub fn set_procedural_building_textures(&mut self, palette_rgba: &[u8], pal_w: u32, pal_h: u32, facade_rgba: &[u8], fac_w: u32, fac_h: u32) -> Result<(), VulkanError> {
+        let (palette_image, pal_b) = upload_srgb_texture_no_mips(&self.device, "endure palette v4", palette_rgba, pal_w, pal_h)?;
+        let (facade_image, fac_b) = upload_srgb_mipmapped_texture(&self.device, "endure facade atlas v2", facade_rgba, fac_w, fac_h)?;
+        self.palette_image = palette_image;
+        self.facade_image = facade_image;
+        self.building_textures_bytes = pal_b + fac_b;
+        self.rebuild_camera_groups()
     }
 
     /// Fallible procedural building tile upload enforcing the strict v2 14-float (56-byte) vertex
@@ -1321,8 +1465,17 @@ impl EndureWorldSubsystem {
                 pass.draw_indexed(0..tile.contact_index_count, 0, 0..1);
             }
         }
-        // 2. Opaque procedural buildings (writes depth + SURFACE_MASK_BIT stencil).
-        pass.set_pipeline(&self.pipelines.opaque);
+        // 2. Opaque procedural buildings (day / night / blended dusk variant selection).
+        let bldg_pipeline = if self.env.highlight_seed < -1.5 {
+            &self.pipelines.opaque
+        } else if self.env.night <= 0.001 {
+            &self.pipelines.opaque_day
+        } else if self.env.night >= 0.999 {
+            &self.pipelines.opaque_night
+        } else {
+            &self.pipelines.opaque
+        };
+        pass.set_pipeline(bldg_pipeline);
         pass.set_group(0, &self.camera_world_group);
         pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
         for key in &self.drawn_keys {
@@ -1423,13 +1576,49 @@ impl RenderSubsystem for EndureWorldSubsystem {
         let mut caster_hashes = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
         let mut has_casters = [false, false];
 
+        if context.shadow_map.raw() != self.shadow_map.raw() {
+            self.shadow_map = context.shadow_map.clone();
+            self.rebuild_camera_groups()?;
+        }
+
+        // Evaluate Tiltshift `river()` planar water reflection gating before building draws.
+        let refl_plan = self.water.evaluate_reflection(context, flat, meters_per_unit);
+        self.water_reflection_active = refl_plan.is_some();
+        self.refl_drawn_keys.clear();
+        let reflection_params = if let Some(plan) = refl_plan {
+            let rw = (context.draw_width / 2).max(1);
+            let rh = (context.draw_height / 2).max(1);
+            let needs_alloc = self.reflection_targets.as_ref().is_none_or(|t| t.width != rw || t.height != rh);
+            if needs_alloc {
+                self.reflection_targets = Some(ReflectionTargets::new(&self.device, &self.reflection_pass, self.reflection_format, (rw, rh))?);
+            }
+            if let Some(targets) = &self.reflection_targets {
+                self.water.bind_reflection_image(Some(targets.color()))?;
+            }
+            frame.write(
+                &self.camera_refl_buffer,
+                0,
+                &pack_building_camera(&plan.mirror_pv, plan.mirror_eye, meters_per_unit, &matrix::IDENTITY, [plan.clip_z_world, 1.0, 0.0, 0.0]),
+            );
+            [
+                plan.strength,
+                plan.plane_z_world,
+                1.0 / f64::from(context.draw_width.max(1)) as f32,
+                1.0 / f64::from(context.draw_height.max(1)) as f32,
+            ]
+        } else {
+            self.water.bind_reflection_image(None)?;
+            [0.0; 4]
+        };
+
         // 1. Procedural buildings.
         if !self.building_tiles.is_empty() {
             let near_pv = context.shadows.map(|s| s.near.light_projection_view).unwrap_or(matrix::IDENTITY);
             let far_pv = context.shadows.and_then(|s| s.far.as_ref().map(|f| f.light_projection_view)).unwrap_or(near_pv);
-            frame.write(&self.camera_world_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &near_pv));
-            frame.write(&self.camera_near_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &near_pv));
-            frame.write(&self.camera_far_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &far_pv));
+            let no_clip = [0.0f32; 4];
+            frame.write(&self.camera_world_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &near_pv, no_clip));
+            frame.write(&self.camera_near_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &near_pv, no_clip));
+            frame.write(&self.camera_far_buffer, 0, &pack_building_camera(&context.projection_view, view.camera.eye, meters_per_unit, &far_pv, no_clip));
 
             self.update_tile_relief_lifts(context, frame)?;
 
@@ -1470,8 +1659,24 @@ impl RenderSubsystem for EndureWorldSubsystem {
                         }
                     }
                 }
-                if visible_world || casts_any {
+                let mut visible_refl = false;
+                if self.water_reflection_active && tile.opaque_index_buffer.is_some() {
+                    let dist_m = if let Some((c, r)) = center_and_radius {
+                        let dx = c[0] - view.camera.eye[0];
+                        let dy = c[1] - view.camera.eye[1];
+                        ((dx * dx + dy * dy).sqrt() - r).max(0.0) * f64::from(meters_per_unit)
+                    } else {
+                        let dx = origin[0] - view.camera.eye[0];
+                        let dy = origin[1] - view.camera.eye[1];
+                        (dx * dx + dy * dy).sqrt() * f64::from(meters_per_unit)
+                    };
+                    visible_refl = dist_m <= 3200.0;
+                }
+                if visible_world || casts_any || visible_refl {
                     frame.write(&tile.tile_uniform, 0, &pack_building_tile(&model, [origin[0] as f32, origin[1] as f32, origin[2] as f32, u as f32]));
+                }
+                if visible_refl {
+                    self.refl_drawn_keys.push(key.clone());
                 }
                 if visible_world {
                     self.lru_clock += 1;
@@ -1508,8 +1713,63 @@ impl RenderSubsystem for EndureWorldSubsystem {
             &mut has_casters,
         )?;
 
+        if let Some(plan) = refl_plan {
+            self.kits.update_reflection(frame, &plan.mirror_pv, plan.mirror_eye, meters_per_unit);
+        }
+
+        // Collect night lamp light instances & light camera uniform for EndurePost (`endure-lights.wgsl`).
+        self.kits.collect_lamp_lights(flat, view.camera.eye, meters_per_unit, self.env.night, relief, &mut self.lamp_light_instances);
+        if self.env.night > 0.05 && !self.lamp_light_instances.is_empty() {
+            if let Some(inv_pv) = matrix::inverted(&view.camera.projection_view) {
+                let unproj = |nx: f64, ny: f64, nz: f64| -> [f64; 3] {
+                    let x = inv_pv[0] * nx + inv_pv[4] * ny + inv_pv[8] * nz + inv_pv[12];
+                    let y = inv_pv[1] * nx + inv_pv[5] * ny + inv_pv[9] * nz + inv_pv[13];
+                    let z = inv_pv[2] * nx + inv_pv[6] * ny + inv_pv[10] * nz + inv_pv[14];
+                    let w = inv_pv[3] * nx + inv_pv[7] * ny + inv_pv[11] * nz + inv_pv[15];
+                    if w.abs() > 1e-12 { [x / w, y / w, z / w] } else { [x, y, z] }
+                };
+                let nc = unproj(0.0, 0.0, 0.0);
+                let fc = unproj(0.0, 0.0, 1.0);
+                let mc = unproj(0.0, 0.0, 0.5);
+                let mr = unproj(1.0, 0.0, 0.5);
+                let mt = unproj(0.0, 1.0, 0.5);
+                let norm = |v: [f64; 3]| -> [f32; 3] {
+                    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9);
+                    [(v[0] / l) as f32, (v[1] / l) as f32, (v[2] / l) as f32]
+                };
+                let len3 = |a: [f64; 3], b: [f64; 3]| -> f64 {
+                    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+                };
+                let fwd = norm([fc[0] - nc[0], fc[1] - nc[1], fc[2] - nc[2]]);
+                let right = norm([mr[0] - mc[0], mr[1] - mc[1], mr[2] - mc[2]]);
+                let up = norm([mt[0] - mc[0], mt[1] - mc[1], mt[2] - mc[2]]);
+                let mid_d = len3(mc, view.camera.eye).max(1e-6);
+                let tan_x = (len3(mr, mc) / mid_d).clamp(0.05, 4.0) as f32;
+                let tan_y = (len3(mt, mc) / mid_d).clamp(0.05, 4.0) as f32;
+                self.lamp_light_camera_bytes = Some(pack_light_camera(
+                    &context.projection_view,
+                    view.camera.eye,
+                    meters_per_unit,
+                    right,
+                    tan_x,
+                    up,
+                    tan_y,
+                    fwd,
+                    map_camera::RenderCamera::NEAR_PLANE as f32,
+                    map_camera::RenderCamera::GPU_FAR_PLANE as f32,
+                    context.draw_width.max(1) as f32,
+                    context.draw_height.max(1) as f32,
+                    self.env.night,
+                ));
+            } else {
+                self.lamp_light_camera_bytes = None;
+            }
+        } else {
+            self.lamp_light_camera_bytes = None;
+        }
+
         // 3. Ground water & pool coping tiles.
-        self.water.update(context, frame, flat, meters_per_unit)?;
+        self.water.update(context, frame, flat, meters_per_unit, reflection_params)?;
 
         // 4. Volumetric weather (clouds, precip, lightning).
         self.weather.update(context, frame, flat, wupm, meters_per_unit, relief)?;
@@ -1518,6 +1778,37 @@ impl RenderSubsystem for EndureWorldSubsystem {
         casters.casts = has_casters;
         casters.contents = caster_hashes.map(|h| h.finish());
         Ok(())
+    }
+
+    fn prepare(&self, device: &Device, frame: &Frame, _context: &FrameContext) {
+        if !self.has_flat_frame || !self.water_reflection_active {
+            return;
+        }
+        let Some(targets) = &self.reflection_targets else { return };
+        let mut pass = Pass::begin_reflection(device, frame, &self.reflection_pass, targets);
+        if !self.refl_drawn_keys.is_empty() {
+            let bldg_pipeline = if self.env.highlight_seed < -1.5 {
+                &self.pipelines.refl_opaque
+            } else if self.env.night <= 0.001 {
+                &self.pipelines.refl_day
+            } else if self.env.night >= 0.999 {
+                &self.pipelines.refl_night
+            } else {
+                &self.pipelines.refl_opaque
+            };
+            pass.set_pipeline(bldg_pipeline);
+            pass.set_group(0, &self.camera_refl_group);
+            for key in &self.refl_drawn_keys {
+                let Some(tile) = self.building_tiles.get(key) else { continue };
+                let Some(opaque_ib) = &tile.opaque_index_buffer else { continue };
+                pass.set_group(1, &tile.tile_group);
+                pass.set_group(2, &tile.relief_group);
+                pass.set_vertex_buffer(0, &tile.vertex_buffer, 0);
+                pass.set_index_buffer(opaque_ib, 0, vk::IndexType::UINT32);
+                pass.draw_indexed(0..tile.opaque_index_count, 0, 0..1);
+            }
+        }
+        self.kits.encode_reflection(&mut pass);
     }
 
     fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, _context: &FrameContext) {

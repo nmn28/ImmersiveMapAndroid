@@ -62,8 +62,8 @@ const PROPS_SHADER: &str = "endure/endure-kits.wgsl";
 const KIT_TILE_AABB_PAD_METRES: f32 = 40.0;
 const STANDARD_PROP_CULL_METRES: f64 = 600.0;
 
-fn pack_kit_camera(projection_view: &[f32; 16], eye: [f64; 3], meters_per_unit: f32, light_pv: &Mat4) -> [u8; ENDURE_KIT_CAMERA_BYTES as usize] {
-    let mut floats = [0.0f32; 36];
+fn pack_kit_camera(projection_view: &[f32; 16], eye: [f64; 3], meters_per_unit: f32, light_pv: &Mat4, shadow_world_origin_scale: [f32; 4]) -> [u8; ENDURE_KIT_CAMERA_BYTES as usize] {
+    let mut floats = [0.0f32; 40];
     floats[0..16].copy_from_slice(projection_view);
     floats[16] = eye[0] as f32;
     floats[17] = eye[1] as f32;
@@ -72,6 +72,7 @@ fn pack_kit_camera(projection_view: &[f32; 16], eye: [f64; 3], meters_per_unit: 
     for i in 0..16 {
         floats[20 + i] = light_pv[i] as f32;
     }
+    floats[36..40].copy_from_slice(&shadow_world_origin_scale);
     let mut out = [0u8; ENDURE_KIT_CAMERA_BYTES as usize];
     for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
         *chunk = v.to_le_bytes();
@@ -316,6 +317,7 @@ struct TilePropCameraSlot {
     last_world_uploaded_frame: u64,
     last_shadow_uploaded_frame: u64,
     eye_local: [f64; 3],
+    tile_origin_and_scale: [f32; 4],
     pv_tile: Mat4,
     pv_tile_f32: [f32; 16],
     near_lpv_tile: Mat4,
@@ -475,15 +477,20 @@ pub(crate) struct EndureKitsRenderer {
     relief_sampler: Sampler,
     dummy_relief_image: Image,
 
-    // Shared camera + env (@group(0) for both kits & props)
+    // Shared camera + env + shadows (@group(0) for both kits & props)
     camera_layout: GroupLayout,
     env_buffer: Buffer,
+    shadow_uniform: Buffer,
+    shadow_map: Image,
+    shadow_sampler: Sampler,
     camera_world_buffer: Buffer,
     camera_near_buffer: Buffer,
     camera_far_buffer: Buffer,
+    camera_refl_buffer: Buffer,
     camera_world_group: Group,
     camera_near_group: Group,
     camera_far_group: Group,
+    camera_refl_group: Group,
     empty_group: Group,
 
     // Pack-building kit tiles (`endure-kit-tiles.wgsl`)
@@ -492,6 +499,8 @@ pub(crate) struct EndureKitsRenderer {
     kit_relief_layout: GroupLayout,
     kit_tile_std_pipeline: Pipeline,
     kit_tile_night_pipeline: Pipeline,
+    kit_tile_std_refl_pipeline: Pipeline,
+    kit_tile_night_refl_pipeline: Pipeline,
     kit_tile_shadow_pipeline: Pipeline,
     kit_tile_uniforms_buf: Buffer,
     kit_tile_uniforms_group: Group,
@@ -545,16 +554,24 @@ impl EndureKitsRenderer {
         device: &Arc<Device>,
         pass: &FramePass,
         caster_pass: &FramePass,
+        reflection_pass: &FramePass,
         env_buffer: &Buffer,
+        shadow_uniform: &Buffer,
+        initial_shadow_map: &Image,
     ) -> Result<Self, VulkanError> {
         let palette_sampler = Sampler::nearest(device)?;
         let prop_sampler = Sampler::repeating(device)?;
         let relief_sampler = Sampler::linear(device)?;
+        let shadow_sampler = Sampler::comparison(device)?;
         let dummy_relief_image = Image::sampled(device, "endure kit dummy relief", vk::Format::R16_SFLOAT, 1, 1, Some(&[0u8, 0u8]))?;
         let (default_palette_image, _) = upload_srgb_texture(device, "endure kit default palette", &[210, 210, 215, 255], 1, 1)?;
         let (white_prop_image, _) = upload_srgb_texture(device, "endure prop white fallback", &[255, 255, 255, 255], 1, 1)?;
 
-        let camera_layout = GroupLayout::new(device, "endure kit camera", &[Binding::Uniform, Binding::Uniform])?;
+        let camera_layout = GroupLayout::new(
+            device,
+            "endure kit camera",
+            &[Binding::Uniform, Binding::Uniform, Binding::Uniform, Binding::Image, Binding::Sampler],
+        )?;
         let empty_layout = GroupLayout::new(device, "endure kit empty", &[])?;
         let kit_tile_uniform_layout = GroupLayout::new(device, "endure kit tile uniform", &[Binding::MovingUniform])?;
         let kit_palette_layout = GroupLayout::new(device, "endure kit palette", &[Binding::Image, Binding::Sampler])?;
@@ -623,6 +640,19 @@ impl EndureKitsRenderer {
         let mut kit_world = Pipeline::all(device, pass, &[kit_std_desc, kit_night_desc])?.into_iter();
         let kit_tile_std_pipeline = kit_world.next().expect("kit std pipeline");
         let kit_tile_night_pipeline = kit_world.next().expect("kit night pipeline");
+        let kit_std_refl_desc = PipelineDescription {
+            name: "endure kit tiles std refl",
+            stencil: None,
+            ..kit_std_desc
+        };
+        let kit_night_refl_desc = PipelineDescription {
+            name: "endure kit tiles night refl",
+            stencil: None,
+            ..kit_night_desc
+        };
+        let mut kit_refl = Pipeline::all(device, reflection_pass, &[kit_std_refl_desc, kit_night_refl_desc])?.into_iter();
+        let kit_tile_std_refl_pipeline = kit_refl.next().expect("kit std refl pipeline");
+        let kit_tile_night_refl_pipeline = kit_refl.next().expect("kit night refl pipeline");
         let kit_tile_shadow_pipeline = Pipeline::new(
             device,
             caster_pass,
@@ -706,10 +736,25 @@ impl EndureKitsRenderer {
         let camera_world_buffer = Buffer::per_frame(device, "endure kit camera world", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_KIT_CAMERA_BYTES)?;
         let camera_near_buffer = Buffer::per_frame(device, "endure kit camera near", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_KIT_CAMERA_BYTES)?;
         let camera_far_buffer = Buffer::per_frame(device, "endure kit camera far", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_KIT_CAMERA_BYTES)?;
+        let camera_refl_buffer = Buffer::per_frame(device, "endure kit camera refl", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_KIT_CAMERA_BYTES)?;
 
-        let camera_world_group = Group::new(&camera_layout, "endure kit cam world", &[Resource::Buffer(&camera_world_buffer), Resource::Buffer(env_buffer)])?;
-        let camera_near_group = Group::new(&camera_layout, "endure kit cam near", &[Resource::Buffer(&camera_near_buffer), Resource::Buffer(env_buffer)])?;
-        let camera_far_group = Group::new(&camera_layout, "endure kit cam far", &[Resource::Buffer(&camera_far_buffer), Resource::Buffer(env_buffer)])?;
+        let make_cam_group = |cam_buf: &Buffer, name: &str| -> Result<Group, VulkanError> {
+            Group::new(
+                &camera_layout,
+                name,
+                &[
+                    Resource::Buffer(cam_buf),
+                    Resource::Buffer(env_buffer),
+                    Resource::Buffer(shadow_uniform),
+                    Resource::Image(initial_shadow_map),
+                    Resource::Sampler(&shadow_sampler),
+                ],
+            )
+        };
+        let camera_world_group = make_cam_group(&camera_world_buffer, "endure kit cam world")?;
+        let camera_near_group = make_cam_group(&camera_near_buffer, "endure kit cam near")?;
+        let camera_far_group = make_cam_group(&camera_far_buffer, "endure kit cam far")?;
+        let camera_refl_group = make_cam_group(&camera_refl_buffer, "endure kit cam refl")?;
         let empty_group = Group::new(&empty_layout, "endure kit empty", &[])?;
 
         let initial_slots = 32usize;
@@ -725,18 +770,25 @@ impl EndureKitsRenderer {
             dummy_relief_image,
             camera_layout,
             env_buffer: env_buffer.clone(),
+            shadow_uniform: shadow_uniform.clone(),
+            shadow_map: initial_shadow_map.clone(),
+            shadow_sampler,
             camera_world_buffer,
             camera_near_buffer,
             camera_far_buffer,
+            camera_refl_buffer,
             camera_world_group,
             camera_near_group,
             camera_far_group,
+            camera_refl_group,
             empty_group,
             kit_tile_uniform_layout,
             kit_palette_layout,
             kit_relief_layout,
             kit_tile_std_pipeline,
             kit_tile_night_pipeline,
+            kit_tile_std_refl_pipeline,
+            kit_tile_night_refl_pipeline,
             kit_tile_shadow_pipeline,
             kit_tile_uniforms_buf,
             kit_tile_uniforms_group,
@@ -1103,9 +1155,39 @@ impl EndureKitsRenderer {
         let cam_world_buf = Buffer::per_frame(&self.device, "endure tile prop cam w", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_KIT_CAMERA_BYTES)?;
         let cam_near_buf = Buffer::per_frame(&self.device, "endure tile prop cam n", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_KIT_CAMERA_BYTES)?;
         let cam_far_buf = Buffer::per_frame(&self.device, "endure tile prop cam f", vk::BufferUsageFlags::UNIFORM_BUFFER, ENDURE_KIT_CAMERA_BYTES)?;
-        let cam_world_group = Group::new(&self.camera_layout, "endure tile prop cam w", &[Resource::Buffer(&cam_world_buf), Resource::Buffer(&self.env_buffer)])?;
-        let cam_near_group = Group::new(&self.camera_layout, "endure tile prop cam n", &[Resource::Buffer(&cam_near_buf), Resource::Buffer(&self.env_buffer)])?;
-        let cam_far_group = Group::new(&self.camera_layout, "endure tile prop cam f", &[Resource::Buffer(&cam_far_buf), Resource::Buffer(&self.env_buffer)])?;
+        let cam_world_group = Group::new(
+            &self.camera_layout,
+            "endure tile prop cam w",
+            &[
+                Resource::Buffer(&cam_world_buf),
+                Resource::Buffer(&self.env_buffer),
+                Resource::Buffer(&self.shadow_uniform),
+                Resource::Image(&self.shadow_map),
+                Resource::Sampler(&self.shadow_sampler),
+            ],
+        )?;
+        let cam_near_group = Group::new(
+            &self.camera_layout,
+            "endure tile prop cam n",
+            &[
+                Resource::Buffer(&cam_near_buf),
+                Resource::Buffer(&self.env_buffer),
+                Resource::Buffer(&self.shadow_uniform),
+                Resource::Image(&self.shadow_map),
+                Resource::Sampler(&self.shadow_sampler),
+            ],
+        )?;
+        let cam_far_group = Group::new(
+            &self.camera_layout,
+            "endure tile prop cam f",
+            &[
+                Resource::Buffer(&cam_far_buf),
+                Resource::Buffer(&self.env_buffer),
+                Resource::Buffer(&self.shadow_uniform),
+                Resource::Image(&self.shadow_map),
+                Resource::Sampler(&self.shadow_sampler),
+            ],
+        )?;
         let slot_idx = self.tile_prop_camera_slots.insert(TilePropCameraSlot {
             cam_world_buf,
             cam_world_group,
@@ -1117,6 +1199,7 @@ impl EndureKitsRenderer {
             last_world_uploaded_frame: 0,
             last_shadow_uploaded_frame: 0,
             eye_local: [0.0; 3],
+            tile_origin_and_scale: [0.0, 0.0, 0.0, 1.0],
             pv_tile: matrix::IDENTITY,
             pv_tile_f32: [0.0; 16],
             near_lpv_tile: matrix::IDENTITY,
@@ -1708,10 +1791,37 @@ impl EndureKitsRenderer {
         let near_pv = context.shadows.map(|s| s.near.light_projection_view).unwrap_or(matrix::IDENTITY);
         let far_pv = context.shadows.and_then(|s| s.far.as_ref().map(|f| f.light_projection_view)).unwrap_or(near_pv);
 
+        if context.shadow_map.raw() != self.shadow_map.raw() {
+            self.shadow_map = context.shadow_map.clone();
+            let rebuild = |cam_buf: &Buffer, name: &str| -> Result<Group, VulkanError> {
+                Group::new(
+                    &self.camera_layout,
+                    name,
+                    &[
+                        Resource::Buffer(cam_buf),
+                        Resource::Buffer(&self.env_buffer),
+                        Resource::Buffer(&self.shadow_uniform),
+                        Resource::Image(&self.shadow_map),
+                        Resource::Sampler(&self.shadow_sampler),
+                    ],
+                )
+            };
+            self.camera_world_group = rebuild(&self.camera_world_buffer, "endure kit cam world")?;
+            self.camera_near_group = rebuild(&self.camera_near_buffer, "endure kit cam near")?;
+            self.camera_far_group = rebuild(&self.camera_far_buffer, "endure kit cam far")?;
+            self.camera_refl_group = rebuild(&self.camera_refl_buffer, "endure kit cam refl")?;
+            for slot in self.tile_prop_camera_slots.values_mut() {
+                slot.cam_world_group = rebuild(&slot.cam_world_buf, "endure tile prop cam w")?;
+                slot.cam_near_group = rebuild(&slot.cam_near_buf, "endure tile prop cam n")?;
+                slot.cam_far_group = rebuild(&slot.cam_far_buf, "endure tile prop cam f")?;
+            }
+        }
+
         if !self.kit_tiles.is_empty() || !self.instanced_batches.is_empty() {
-            frame.write(&self.camera_world_buffer, 0, &pack_kit_camera(&context.projection_view, eye, meters_per_unit, &near_pv));
-            frame.write(&self.camera_near_buffer, 0, &pack_kit_camera(&context.projection_view, eye, meters_per_unit, &near_pv));
-            frame.write(&self.camera_far_buffer, 0, &pack_kit_camera(&context.projection_view, eye, meters_per_unit, &far_pv));
+            let identity_origin = [0.0, 0.0, 0.0, 1.0];
+            frame.write(&self.camera_world_buffer, 0, &pack_kit_camera(&context.projection_view, eye, meters_per_unit, &near_pv, identity_origin));
+            frame.write(&self.camera_near_buffer, 0, &pack_kit_camera(&context.projection_view, eye, meters_per_unit, &near_pv, identity_origin));
+            frame.write(&self.camera_far_buffer, 0, &pack_kit_camera(&context.projection_view, eye, meters_per_unit, &far_pv, identity_origin));
         }
 
         // 1. Update GPU relief textures & span lifts for kit tiles.
@@ -1907,6 +2017,7 @@ impl EndureKitsRenderer {
                         (eye[1] - tile_origin[1]) * inv_u,
                         (eye[2] - t_tile[14]) * inv_u,
                     ];
+                    cam_slot.tile_origin_and_scale = [tile_origin[0] as f32, tile_origin[1] as f32, t_tile[14] as f32, tile_u as f32];
                     cam_slot.pv_tile = matrix::multiply(&context.view.camera.projection_view, &t_tile);
                     // GPU depth buffer uses `RenderCamera::gpu_clip_depth_adjustment()` (scaling clip Z by
                     // REAL_DEPTH_SCALE so basemap flat layers & Endure ground/water share exact clip depth).
@@ -1982,7 +2093,7 @@ impl EndureKitsRenderer {
                     frame.write(
                         &cam_slot.cam_world_buf,
                         0,
-                        &pack_kit_camera(&cam_slot.pv_tile_f32, cam_slot.eye_local, 1.0, &cam_slot.near_lpv_tile),
+                        &pack_kit_camera(&cam_slot.pv_tile_f32, cam_slot.eye_local, 1.0, &cam_slot.near_lpv_tile, cam_slot.tile_origin_and_scale),
                     );
                     cam_slot.last_world_uploaded_frame = prop_frame_id;
                 }
@@ -1991,7 +2102,7 @@ impl EndureKitsRenderer {
                         frame.write(
                             &cam_slot.cam_near_buf,
                             0,
-                            &pack_kit_camera(&cam_slot.pv_tile_f32, cam_slot.eye_local, 1.0, &cam_slot.near_lpv_tile),
+                            &pack_kit_camera(&cam_slot.pv_tile_f32, cam_slot.eye_local, 1.0, &cam_slot.near_lpv_tile, cam_slot.tile_origin_and_scale),
                         );
                         cam_slot.last_shadow_uploaded_frame = prop_frame_id;
                     }
@@ -2209,6 +2320,126 @@ impl EndureKitsRenderer {
             }
         }
         Ok(())
+    }
+
+    /// Updates mirrored kit camera for the half-res water reflection pass.
+    pub fn update_reflection(&self, frame: &Frame, mirror_pv: &[f32; 16], mirror_eye: [f64; 3], meters_per_unit: f32) {
+        if self.kit_tile_draws.is_empty() {
+            return;
+        }
+        frame.write(
+            &self.camera_refl_buffer,
+            0,
+            &pack_kit_camera(mirror_pv, mirror_eye, meters_per_unit, &matrix::IDENTITY, [0.0, 0.0, 0.0, 1.0]),
+        );
+    }
+
+    /// Encodes pack-building kit tiles into the half-res water planar reflection pass.
+    pub fn encode_reflection(&self, pass: &mut Pass<'_>) {
+        if self.kit_tile_draws.is_empty() {
+            return;
+        }
+        let mut any_night = false;
+        let mut bound_std = false;
+        for draw in &self.kit_tile_draws {
+            let Some(tile) = self.kit_tiles.get(&draw.tile_key) else { continue };
+            let mut tile_bound = false;
+            for &(range_idx, drawn_count) in &draw.thinned_ranges {
+                let Some(range) = tile.ranges.get(range_idx) else { continue };
+                let Some(module) = self.kit_modules.get(&range.module_key) else { continue };
+                if module.night_index_count > 0 { any_night = true; }
+                if module.std_index_count == 0 { continue; }
+                if !bound_std {
+                    pass.set_pipeline(&self.kit_tile_std_refl_pipeline);
+                    pass.set_group(0, &self.camera_refl_group);
+                    bound_std = true;
+                }
+                if !tile_bound {
+                    pass.set_group_at(1, &self.kit_tile_uniforms_group, draw.slot_idx * ENDURE_KIT_TILE_SLOT_BYTES as u32);
+                    pass.set_group(3, &tile.relief_group);
+                    tile_bound = true;
+                }
+                let pal = self.kit_palettes.get(&module.palette_id).map_or(&self.default_palette_group, |p| &p.group);
+                pass.set_group(2, pal);
+                pass.set_vertex_buffer(0, &module.buffer, 0);
+                let inst_offset = u64::from(range.first_instance) * u64::from(ENDURE_KIT_TILE_INSTANCE_STRIDE);
+                pass.set_vertex_buffer(1, &tile.instance_buffer, inst_offset);
+                pass.set_index_buffer(&module.buffer, module.index_offset, vk::IndexType::UINT32);
+                pass.draw_indexed(0..module.std_index_count, 0, 0..drawn_count);
+            }
+        }
+        if any_night {
+            pass.set_pipeline(&self.kit_tile_night_refl_pipeline);
+            pass.set_group(0, &self.camera_refl_group);
+            for draw in &self.kit_tile_draws {
+                let Some(tile) = self.kit_tiles.get(&draw.tile_key) else { continue };
+                let mut tile_bound = false;
+                for &(range_idx, drawn_count) in &draw.thinned_ranges {
+                    let Some(range) = tile.ranges.get(range_idx) else { continue };
+                    let Some(module) = self.kit_modules.get(&range.module_key) else { continue };
+                    if module.night_index_count == 0 { continue; }
+                    if !tile_bound {
+                        pass.set_group_at(1, &self.kit_tile_uniforms_group, draw.slot_idx * ENDURE_KIT_TILE_SLOT_BYTES as u32);
+                        pass.set_group(3, &tile.relief_group);
+                        tile_bound = true;
+                    }
+                    let pal = self.kit_palettes.get(&module.palette_id).map_or(&self.default_palette_group, |p| &p.group);
+                    pass.set_group(2, pal);
+                    pass.set_vertex_buffer(0, &module.buffer, 0);
+                    let inst_offset = u64::from(range.first_instance) * u64::from(ENDURE_KIT_TILE_INSTANCE_STRIDE);
+                    pass.set_vertex_buffer(1, &tile.instance_buffer, inst_offset);
+                    pass.set_index_buffer(&module.buffer, module.index_offset, vk::IndexType::UINT32);
+                    pass.draw_indexed(module.std_index_count..module.std_index_count + module.night_index_count, 0, 0..drawn_count);
+                }
+            }
+        }
+    }
+
+    /// Collects night-only near-range point light pools from placed streetlamp & stadium-lamp props.
+    pub fn collect_lamp_lights(
+        &self,
+        flat: &FlatRenderState,
+        eye: [f64; 3],
+        meters_per_unit: f32,
+        night: f32,
+        relief: EndureReliefFrame,
+        out: &mut Vec<[f32; 8]>,
+    ) {
+        out.clear();
+        if night <= 0.05 || self.instanced_batches.is_empty() {
+            return;
+        }
+        let max_dist_m = 320.0_f64;
+        let max_lights = 512usize;
+        for &batch_slot in self.instanced_batches.values() {
+            let Some(batch) = self.instanced_batch_slots.get(batch_slot) else { continue };
+            let lower = batch.asset_id.to_ascii_lowercase();
+            let is_stadium = lower.contains("stadium_lamp") || lower.contains("stadiumlamp") || lower.contains("floodlight");
+            let is_street = !is_stadium && (lower.contains("streetlamp") || lower.contains("street_lamp") || lower.contains("streetlight") || lower.contains("lamppost") || lower.contains("lamp_post") || lower.contains("lamp_street"));
+            if !is_stadium && !is_street {
+                continue;
+            }
+            for (idx, inst) in batch.inputs.iter().enumerate() {
+                if out.len() >= max_lights { return; }
+                let ground_m = batch.cached_ground_m.get(idx).copied().flatten();
+                let (m, _, _) = instance_world_matrix_with_ground(inst, ground_m, flat, relief);
+                let lat_rad = inst.lat.to_radians();
+                let upm = map_geo::projection::world_units_per_meter(lat_rad, flat.render_map_size);
+                let scale_y = f64::from(inst.scale_xyz[2].abs().max(inst.scale_xyz[1].abs()).max(0.1));
+                let bulb_h_m = if is_stadium { (18.0 * scale_y).max(12.0) } else { (6.2 * scale_y).max(3.8) };
+                let wx = m[12];
+                let wy = m[13];
+                let wz = m[14] + bulb_h_m * upm;
+                let dist_m = ((wx - eye[0]).powi(2) + (wy - eye[1]).powi(2) + (wz - eye[2]).powi(2)).sqrt() * f64::from(meters_per_unit);
+                if dist_m > max_dist_m { continue; }
+                let dist_fade = (1.0 - ((dist_m - max_dist_m * 0.65) / (max_dist_m * 0.35)).clamp(0.0, 1.0)) as f32;
+                let radius_w = (if is_stadium { 32.0 } else { 12.5 } * upm) as f32;
+                let brightness = (if is_stadium { 1.55 } else { 1.05 }) * night * dist_fade;
+                if brightness <= 0.01 { continue; }
+                let (cr, cg, cb, spread) = if is_stadium { (0.94, 0.96, 1.0, 1.0) } else { (1.0, 0.78, 0.46, 0.65) };
+                out.push([wx as f32, wy as f32, wz as f32, radius_w, cr * brightness, cg * brightness, cb * brightness, spread]);
+            }
+        }
     }
 
     pub fn encode_world(&self, pass: &mut Pass<'_>) {

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 /// Byte size of `EndureEnvironmentUniform` in `endure-common.wgsl` (10 × vec4f).
 pub const ENDURE_ENVIRONMENT_UNIFORM_BYTES: u64 = 160;
-/// Byte size of `EndureBuildingCamera` in `endure-buildings.wgsl` (`mat4x4f` + `vec4f` + `mat4x4f`).
-pub const ENDURE_BUILDING_CAMERA_BYTES: u64 = 144;
+/// Byte size of `EndureBuildingCamera` in `endure-buildings.wgsl` (`mat4x4f` + `vec4f` + `mat4x4f` + `vec4f`).
+pub const ENDURE_BUILDING_CAMERA_BYTES: u64 = 160;
 /// Byte size of `EndureBuildingTile` / `EndureKitTile` / `EndureWaterTile` (`mat4x4f` + `vec4f`).
 pub const ENDURE_BUILDING_TILE_BYTES: u64 = 80;
 /// Byte size of `EndureReliefLiftUniform` in `endure-buildings.wgsl` (2 × vec4f).
@@ -22,7 +22,7 @@ pub const ENDURE_BUILDING_VERTEX_FLOATS: usize = 14;
 pub const ENDURE_BUILDING_VERTEX_STRIDE: u32 = (ENDURE_BUILDING_VERTEX_FLOATS * 4) as u32;
 
 /// Byte size of `EndureKitCamera` in `endure-kits.wgsl` & `endure-kit-tiles.wgsl`.
-pub const ENDURE_KIT_CAMERA_BYTES: u64 = 144;
+pub const ENDURE_KIT_CAMERA_BYTES: u64 = 160;
 /// Float count per pack-building kit module vertex (`pos3 + normal3 + uv2` = 8 floats).
 pub const ENDURE_KIT_TILE_VERTEX_FLOATS: usize = 8;
 /// Byte stride per pack-building kit module vertex (32 bytes).
@@ -41,8 +41,8 @@ pub const ENDURE_KIT_VERTEX_STRIDE: u32 = (ENDURE_KIT_VERTEX_FLOATS * 4) as u32;
 /// Byte size of one `EndureInstance` storage record (`mat4x4f` + `vec4f` = 80 bytes).
 pub const ENDURE_INSTANCE_BYTES: u64 = 80;
 
-/// Byte size of `EndureWaterCamera` in `endure-water.wgsl` (`mat4x4f` + `vec4f`).
-pub const ENDURE_WATER_CAMERA_BYTES: u64 = 80;
+/// Byte size of `EndureWaterCamera` in `endure-water.wgsl` (`mat4x4f` + 2 × `vec4f`).
+pub const ENDURE_WATER_CAMERA_BYTES: u64 = 96;
 /// Float count per ground water vertex (`pos3 + normal3 + color3 + material_id1` = 10 floats).
 pub const ENDURE_WATER_VERTEX_FLOATS: usize = 10;
 /// Byte stride per ground water vertex (40 bytes).
@@ -57,6 +57,10 @@ pub const DEFAULT_PRECIP_PARTICLE_COUNT: u32 = 3600;
 pub const ENDURE_OVERLAY_CAMERA_BYTES: u64 = 96;
 /// Byte size of `EndurePostUniform` in `endure-post.wgsl` (3 × `vec4f`).
 pub const ENDURE_POST_UNIFORM_BYTES: u64 = 48;
+/// Byte size of `EndureLightCamera` in `endure-lights.wgsl` (`mat4x4f` + 5 × `vec4f`).
+pub const ENDURE_LIGHT_CAMERA_BYTES: u64 = 144;
+/// Byte stride of `LightInstanceIn` in `endure-lights.wgsl` (2 × `vec4f`).
+pub const ENDURE_LIGHT_INSTANCE_STRIDE: u32 = 32;
 
 /// Instance flags for `EndureInstanceInput::flags` (bitmask matching `endure-kits.wgsl`).
 pub const ENDURE_FLAG_NIGHT_LIT: u32 = 1 << 0;

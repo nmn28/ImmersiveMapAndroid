@@ -69,6 +69,10 @@ impl FramePass {
     /// to be shown, or copied out. With `smooth` the world is drawn with
     /// `WORLD_SAMPLES` a pixel where the device can.
     pub fn new(device: &Arc<Device>, color: vk::Format, left_in: vk::ImageLayout, smooth: bool) -> Result<FramePass, VulkanError> {
+        Self::new_with_sampled_depth(device, color, left_in, smooth, false)
+    }
+
+    pub fn new_with_sampled_depth(device: &Arc<Device>, color: vk::Format, left_in: vk::ImageLayout, smooth: bool, sample_world_depth: bool) -> Result<FramePass, VulkanError> {
         let world_samples = if smooth && device.capabilities.smooth_world { WORLD_SAMPLES } else { vk::SampleCountFlags::TYPE_1 };
         use vk::{AccessFlags as Access, AttachmentLoadOp as Load, AttachmentStoreOp as Store, ImageLayout as Layout, PipelineStageFlags as Stage};
         let attachment = |format: vk::Format| {
@@ -81,10 +85,11 @@ impl FramePass {
                 .stencil_store_op(Store::DONT_CARE)
                 .initial_layout(Layout::UNDEFINED)
         };
+        let depth_store = if sample_world_depth { Store::STORE } else { Store::DONT_CARE };
         let attachments = [
             attachment(color).store_op(Store::STORE).final_layout(left_in),
             // The stencil carries the tile-priority marks and the surface bits.
-            attachment(device.capabilities.depth_stencil_format).stencil_load_op(Load::CLEAR).final_layout(Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+            attachment(device.capabilities.depth_stencil_format).store_op(depth_store).stencil_load_op(Load::CLEAR).final_layout(Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
             attachment(OVERLAY_DEPTH_FORMAT).final_layout(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
         ];
         let picture = [vk::AttachmentReference { attachment: 0, layout: Layout::COLOR_ATTACHMENT_OPTIMAL }];
@@ -131,7 +136,7 @@ impl FramePass {
             // Safety: the description lives through the call.
             unsafe { device.raw().create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }
         } else {
-            FramePass::smooth(device, color, left_in, &dependencies)
+            FramePass::smooth(device, color, left_in, &dependencies, sample_world_depth)
         };
         let raw = made.map_err(VulkanError::at("the frame's pass"))?;
         Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color, world_samples, has_color: true })))
@@ -142,7 +147,7 @@ impl FramePass {
     /// colour a pixel, and the first of them the depth the overlay reads.
     /// The overlay draws over the picture as it does without them, since
     /// its text has edges of its own making.
-    fn smooth(device: &Device, color: vk::Format, left_in: vk::ImageLayout, dependencies: &[vk::SubpassDependency]) -> Result<vk::RenderPass, vk::Result> {
+    fn smooth(device: &Device, color: vk::Format, left_in: vk::ImageLayout, dependencies: &[vk::SubpassDependency], sample_world_depth: bool) -> Result<vk::RenderPass, vk::Result> {
         use vk::{AttachmentLoadOp as Load, AttachmentStoreOp as Store, ImageAspectFlags as Aspect, ImageLayout as Layout};
         let (one, depth_stencil) = (vk::SampleCountFlags::TYPE_1, device.capabilities.depth_stencil_format);
         let attachment = |format: vk::Format, samples: vk::SampleCountFlags| {
@@ -161,7 +166,7 @@ impl FramePass {
             attachment(depth_stencil, WORLD_SAMPLES).stencil_load_op(Load::CLEAR).final_layout(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
             attachment(OVERLAY_DEPTH_FORMAT, one).final_layout(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
             attachment(color, WORLD_SAMPLES).final_layout(Layout::COLOR_ATTACHMENT_OPTIMAL),
-            attachment(depth_stencil, one).load_op(Load::DONT_CARE).final_layout(Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+            attachment(depth_stencil, one).load_op(Load::DONT_CARE).store_op(if sample_world_depth { Store::STORE } else { Store::DONT_CARE }).final_layout(Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
         ];
         let reference = |attachment: u32, layout: Layout, aspects: Aspect| vk::AttachmentReference2::default().attachment(attachment).layout(layout).aspect_mask(aspects);
         let both = Aspect::DEPTH | Aspect::STENCIL;
@@ -285,6 +290,87 @@ impl FramePass {
         Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color: format, world_samples: samples, has_color: true })))
     }
 
+    /// Half-res planar water reflection pass: 1x colour cleared transparent + 1x D32 depth.
+    pub fn reflection(device: &Arc<Device>, color: vk::Format) -> Result<FramePass, VulkanError> {
+        use vk::{AccessFlags as Access, AttachmentLoadOp as Load, AttachmentStoreOp as Store, ImageLayout as Layout, PipelineStageFlags as Stage};
+        let attachments = [
+            vk::AttachmentDescription::default()
+                .format(color)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(Load::CLEAR)
+                .store_op(Store::STORE)
+                .stencil_load_op(Load::DONT_CARE)
+                .stencil_store_op(Store::DONT_CARE)
+                .initial_layout(Layout::UNDEFINED)
+                .final_layout(Layout::SHADER_READ_ONLY_OPTIMAL),
+            vk::AttachmentDescription::default()
+                .format(OVERLAY_DEPTH_FORMAT)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(Load::CLEAR)
+                .store_op(Store::DONT_CARE)
+                .stencil_load_op(Load::DONT_CARE)
+                .stencil_store_op(Store::DONT_CARE)
+                .initial_layout(Layout::UNDEFINED)
+                .final_layout(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        ];
+        let color_ref = [vk::AttachmentReference { attachment: 0, layout: Layout::COLOR_ATTACHMENT_OPTIMAL }];
+        let depth_ref = vk::AttachmentReference { attachment: 1, layout: Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+        let subpasses = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_ref).depth_stencil_attachment(&depth_ref)];
+        let dependencies = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(Stage::FRAGMENT_SHADER | Stage::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(Access::SHADER_READ | Access::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT | Stage::EARLY_FRAGMENT_TESTS)
+                .dst_access_mask(Access::COLOR_ATTACHMENT_WRITE | Access::DEPTH_STENCIL_ATTACHMENT_WRITE),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(Access::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(Stage::FRAGMENT_SHADER)
+                .dst_access_mask(Access::SHADER_READ),
+        ];
+        let raw = unsafe { device.raw().create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }.map_err(VulkanError::at("the water reflection pass"))?;
+        Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color, world_samples: vk::SampleCountFlags::TYPE_1, has_color: true })))
+    }
+
+    /// Additive post-world light pass loading an existing `SHADER_READ_ONLY_OPTIMAL` scene image
+    /// and returning it in `SHADER_READ_ONLY_OPTIMAL` for bloom/post-processing.
+    pub fn additive_load(device: &Arc<Device>, format: vk::Format) -> Result<FramePass, VulkanError> {
+        use vk::{AccessFlags as Access, AttachmentLoadOp as Load, AttachmentStoreOp as Store, ImageLayout as Layout, PipelineStageFlags as Stage};
+        let attachments = [vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(Load::LOAD)
+            .store_op(Store::STORE)
+            .stencil_load_op(Load::DONT_CARE)
+            .stencil_store_op(Store::DONT_CARE)
+            .initial_layout(Layout::SHADER_READ_ONLY_OPTIMAL)
+            .final_layout(Layout::SHADER_READ_ONLY_OPTIMAL)];
+        let color_ref = [vk::AttachmentReference { attachment: 0, layout: Layout::COLOR_ATTACHMENT_OPTIMAL }];
+        let subpasses = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_ref)];
+        let dependencies = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT | Stage::LATE_FRAGMENT_TESTS)
+                .src_access_mask(Access::COLOR_ATTACHMENT_WRITE | Access::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT | Stage::FRAGMENT_SHADER)
+                .dst_access_mask(Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE | Access::SHADER_READ),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(Access::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(Stage::FRAGMENT_SHADER)
+                .dst_access_mask(Access::SHADER_READ),
+        ];
+        let raw = unsafe { device.raw().create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }.map_err(VulkanError::at("the additive lights pass"))?;
+        Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color: format, world_samples: vk::SampleCountFlags::TYPE_1, has_color: true })))
+    }
+
     /// Whether the pass draws a colour.
     pub fn has_color(&self) -> bool {
         self.0.has_color
@@ -317,11 +403,15 @@ pub struct Targets {
 
 impl Targets {
     pub fn new(device: &Arc<Device>, pass: &FramePass, (width, height): (u32, u32), turn: Turn, pictures: &[vk::ImageView]) -> Result<Targets, VulkanError> {
+        Self::new_with_sampled_depth(device, pass, (width, height), turn, pictures, false)
+    }
+
+    pub fn new_with_sampled_depth(device: &Arc<Device>, pass: &FramePass, (width, height): (u32, u32), turn: Turn, pictures: &[vk::ImageView], sample_world_depth: bool) -> Result<Targets, VulkanError> {
         let (samples, one) = (pass.samples(Subpass::World), vk::SampleCountFlags::TYPE_1);
         let depth_stencil = device.capabilities.depth_stencil_format;
-        let world_depth = Image::transient_depth(device, "the world's depth", depth_stencil, width, height, samples, samples == one)?;
+        let world_depth = Image::depth_attachment(device, "the world's depth", depth_stencil, width, height, samples, samples == one, sample_world_depth && samples == one)?;
         let overlay_depth = Image::transient_depth(device, "the overlay's depth", OVERLAY_DEPTH_FORMAT, width, height, one, false)?;
-        let smooth = if samples == one { None } else { Some((Image::transient_samples(device, pass.0.color, width, height, samples)?, Image::transient_depth(device, "the world's first depth", depth_stencil, width, height, one, true)?)) };
+        let smooth = if samples == one { None } else { Some((Image::transient_samples(device, pass.0.color, width, height, samples)?, Image::depth_attachment(device, "the world's first depth", depth_stencil, width, height, one, true, sample_world_depth)?)) };
         let mut targets = Targets { device: device.clone(), width, height, turn, world_depth, overlay_depth, smooth, framebuffers: Vec::with_capacity(pictures.len()) };
         for &picture in pictures {
             let mut views = vec![picture, targets.world_depth.view(), targets.overlay_depth.view()];
@@ -380,6 +470,42 @@ impl Drop for LastTargets {
         for framebuffer in self.framebuffers.drain(..) {
             self.device.discard(Garbage::Framebuffer(framebuffer));
         }
+    }
+}
+
+/// Half-resolution planar reflection render targets (`FramePass::reflection`).
+pub struct ReflectionTargets {
+    device: Arc<Device>,
+    pub width: u32,
+    pub height: u32,
+    color: Image,
+    _depth: Image,
+    framebuffer: vk::Framebuffer,
+}
+
+impl ReflectionTargets {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, format: vk::Format, (width, height): (u32, u32)) -> Result<ReflectionTargets, VulkanError> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let color = Image::scene(device, format, w, h)?;
+        let depth = Image::transient_depth(device, "water reflection depth", OVERLAY_DEPTH_FORMAT, w, h, vk::SampleCountFlags::TYPE_1, false)?;
+        let views = [color.view(), depth.view()];
+        let framebuffer = unsafe { device.raw().create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(pass.raw()).attachments(&views).width(w).height(h).layers(1), None) }.map_err(VulkanError::at("water reflection framebuffer"))?;
+        Ok(ReflectionTargets { device: device.clone(), width: w, height: h, color, _depth: depth, framebuffer })
+    }
+
+    pub fn color(&self) -> &Image {
+        &self.color
+    }
+
+    pub(super) fn framebuffer(&self) -> vk::Framebuffer {
+        self.framebuffer
+    }
+}
+
+impl Drop for ReflectionTargets {
+    fn drop(&mut self) {
+        self.device.discard(Garbage::Framebuffer(self.framebuffer));
     }
 }
 

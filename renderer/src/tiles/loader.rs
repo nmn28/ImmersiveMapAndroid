@@ -44,6 +44,7 @@ use map_style::adaptation::{GlyphCoverage, TileLabelDecisions};
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use map_style::style::{AnyMapStyle, MapStyleRuntime};
 use map_style::support::{LabelFallbackPolicy, LabelLanguage};
+use tile_loading::pace::Pace;
 use tile_parse::options::TileParseOptions;
 use tile_parse::parser::{PreparedTile, TileMvtParser};
 use text_layout::TextLayout;
@@ -161,12 +162,14 @@ struct Queue {
     /// The jobs not taken yet, in the order they were given, and how many a worker is on.
     jobs: VecDeque<TileJob>,
     jobs_running: usize,
+    /// Adaptive network concurrency pacing (`2..=24`, Tiltshift `pace.ts`).
+    pace: Pace,
     stop: bool,
 }
 
 impl Queue {
     fn new() -> Queue {
-        Queue { wanted: VecDeque::new(), taken: HashSet::new(), jobs: VecDeque::new(), jobs_running: 0, stop: false }
+        Queue { wanted: VecDeque::new(), taken: HashSet::new(), jobs: VecDeque::new(), jobs_running: 0, pace: Pace::new(), stop: false }
     }
 }
 
@@ -203,6 +206,7 @@ struct Shared {
     /// Tiles sent and not taken by `landed` yet: counted before a worker
     /// lets go of its tile, so `is_busy` never misses one in between.
     unclaimed: AtomicUsize,
+    started_at: std::time::Instant,
 }
 
 struct LoaderGpu {
@@ -277,20 +281,33 @@ fn parse(shared: &Shared, parser: &TileMvtParser, tile: T) -> Result<PreparedTil
     };
     let mvt = match shared.cache.as_ref().and_then(|cache| cache.get(tile)) {
         Some(bytes) => bytes,
-        None => match shared.source.tile(z, x, y) {
-            Ok(Some(bytes)) => {
-                if let Some(cache) = &shared.cache {
-                    // The header is read now: a cache of an older upload is emptied before it is written to.
-                    shared.cache_checked.call_once(|| cache.check_version(&shared.source.version()));
+        None => {
+            let fetch_started = std::time::Instant::now();
+            match shared.source.tile(z, x, y) {
+                Ok(Some(bytes)) => {
+                    let duration_ms = fetch_started.elapsed().as_secs_f64() * 1000.0;
+                    let now_ms = shared.started_at.elapsed().as_secs_f64() * 1000.0;
+                    if let Ok(mut queue) = shared.queue.lock() {
+                        queue.pace.arrived(duration_ms, bytes.len(), now_ms, false, false);
+                    }
+                    if let Some(cache) = &shared.cache {
+                        // The header is read now: a cache of an older upload is emptied before it is written to.
+                        shared.cache_checked.call_once(|| cache.check_version(&shared.source.version()));
+                    }
+                    if let Some(cache) = &shared.cache {
+                        cache.put(tile, &bytes);
+                    }
+                    bytes
                 }
-                if let Some(cache) = &shared.cache {
-                    cache.put(tile, &bytes);
+                Ok(None) => return Err(Outcome::Missing),
+                Err(error) => {
+                    if let Ok(mut queue) = shared.queue.lock() {
+                        queue.pace.stalled();
+                    }
+                    return Err(Outcome::Failed(error));
                 }
-                bytes
             }
-            Ok(None) => return Err(Outcome::Missing),
-            Err(error) => return Err(Outcome::Failed(error)),
-        },
+        }
     };
     let mvt = lay_overview(shared, z, x, y, mvt);
     parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, &mvt).map_err(|error| Outcome::Failed(ArchiveError::Unreadable(format!("{error:?}"))))
@@ -359,7 +376,9 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
                     queue.jobs_running += 1;
                     break Work::Job(job);
                 }
-                if let Some(tile) = queue.wanted.pop_front() {
+                if !queue.wanted.is_empty() && queue.taken.len() < queue.pace.window()
+                    && let Some(tile) = queue.wanted.pop_front()
+                {
                     queue.taken.insert(key(tile));
                     break Work::Tile(tile);
                 }
@@ -394,7 +413,13 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
         };
         shared.unclaimed.fetch_add(1, Ordering::SeqCst);
         let sent = landed.send(Landed { tile, outcome, style_revision: revision, seconds: started.elapsed().as_secs_f64() });
-        shared.queue.lock().expect("not poisoned").taken.remove(&key(tile));
+        {
+            let mut queue = shared.queue.lock().expect("not poisoned");
+            queue.taken.remove(&key(tile));
+            if !queue.wanted.is_empty() {
+                shared.wake.notify_all();
+            }
+        }
         if sent.is_err() {
             return;
         }
@@ -435,6 +460,7 @@ impl TileLoader {
             gpu: RwLock::new(maker.map(|maker| LoaderGpu { maker, glyphs: None })),
             job_workers: (threads / 2).max(1),
             unclaimed: AtomicUsize::new(0),
+            started_at: std::time::Instant::now(),
         });
         let (sender, landed) = channel();
         let workers = (0..threads)
@@ -454,9 +480,15 @@ impl TileLoader {
         }
     }
 
-    /// The threads a device's loader runs on, `most` at the most: one core is left to the render thread.
+    /// The threads a device's loader runs on, `most` at the most: scaled up to
+    /// `Pace::MAX_WINDOW` (24) so adaptive pacing can expand on fast links.
     pub fn default_threads(most: usize) -> usize {
-        std::thread::available_parallelism().map_or(2, |cores| cores.get().saturating_sub(1)).clamp(1, most.max(1))
+        std::thread::available_parallelism().map_or(4, |cores| cores.get().saturating_sub(1)).clamp(2, most.max(Pace::MAX_WINDOW))
+    }
+
+    /// True when adaptive pacing has enough headroom for speculative around/lead prefetch.
+    pub fn is_roomy(&self) -> bool {
+        self.shared.queue.lock().expect("not poisoned").pace.roomy()
     }
 
     /// The tiles to load, most needed first. Replaces what was wanted

@@ -11,7 +11,7 @@ use ash::vk;
 use super::buffer::Buffer;
 use super::device::Device;
 use super::group::Group;
-use super::passes::{FramePass, LastTargets, SideTargets, Targets};
+use super::passes::{FramePass, LastTargets, ReflectionTargets, SideTargets, Targets};
 use super::turn::Turn;
 use super::pipeline::{Pipeline, TURN_RANGE};
 use super::ring::Frame;
@@ -51,6 +51,13 @@ impl<'a> Pass<'a> {
         let value = if pass.has_color() { vk::ClearValue { color: vk::ClearColorValue { float32: clear } } } else { vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } } };
         // The second is unread but by a pass that draws into samples first.
         Pass::record(device, frame, pass, targets.framebuffer(layer), (targets.width, targets.height), Turn::None, &[value, value])
+    }
+
+    /// Begins the half-res water planar reflection pass (`FramePass::reflection`).
+    pub fn begin_reflection(device: &'a Device, frame: &Frame, pass: &FramePass, targets: &ReflectionTargets) -> Pass<'a> {
+        let color = vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } };
+        let depth = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } };
+        Pass::record(device, frame, pass, targets.framebuffer(), (targets.width, targets.height), Turn::None, &[color, depth])
     }
 
     /// Begins the last pass (`FramePass::last`) onto a picture of

@@ -71,6 +71,8 @@ use super::relief::{self, LiftKey, ReliefPasses, TileRelief};
 use crate::relief::frame::ground_relief_gpu::ReliefBinding;
 use crate::relief::ground_relief_runtime::GroundReliefFrameStart;
 use map_geo::matrix;
+use tile_loading::around::{around_tiles, predicted_tiles};
+use tile_loading::predictor::{Predictor, PredictorCamera};
 use tile_loading::retry::TileRetryController;
 use tile_parse::unification::{GroundStyleRun, RUN_ALPHA_OPAQUE, RUN_FLATTENED, RUN_LINES_CLASS};
 
@@ -624,6 +626,8 @@ pub struct FlatTilesSubsystem {
     tree_level: usize,
     /// Where the roads' draws start in `draws`.
     roads_start: usize,
+    predictor: Predictor,
+    last_pred_cam: Option<PredictorCamera>,
     stats: TileStats,
 }
 
@@ -1012,6 +1016,8 @@ impl FlatTilesSubsystem {
             raster_colors: 0,
             tree_level: 0,
             roads_start: 0,
+            predictor: Predictor::new(),
+            last_pred_cam: None,
             stats: TileStats::default(),
         };
         let (frame, standing) = subsystem.frame_groups(shadows.map(), shadows.mask())?;
@@ -1303,8 +1309,9 @@ impl FlatTilesSubsystem {
         }
     }
 
-    /// Asks the loader for the targets not in yet, or in only as stale stand-ins, in the coverage's order.
-    fn want(&mut self, targets: &[(Slot, Rules)]) {
+    /// Asks the loader for the targets not in yet, or in only as stale stand-ins, in the coverage's order,
+    /// followed by predictive lead / around prefetch tiles (visible tiles always go first).
+    fn want(&mut self, targets: &[(Slot, Rules)], prefetch: &[T]) {
         let now = self.now();
         let mut seen = std::collections::HashSet::new();
         let mut wanted: Vec<T> = targets
@@ -1313,6 +1320,11 @@ impl FlatTilesSubsystem {
             .filter(|tile| seen.insert(key(*tile)))
             .filter(|tile| self.resident.get(&key(*tile)).is_none_or(|resident| resident.stale))
             .collect();
+        for &tile in prefetch {
+            if seen.insert(key(tile)) && self.resident.get(&key(tile)).is_none_or(|resident| resident.stale) {
+                wanted.push(tile);
+            }
+        }
         // Nothing has failed nearly always, and then no tile is asked about.
         if !self.retry.is_idle() {
             // A tile the camera has left keeps no window: it would wake a frame that does not want it.
@@ -2540,7 +2552,42 @@ impl RenderSubsystem for FlatTilesSubsystem {
         let flat = on_plane && self.lays_backdrop;
         // The plane's horizon backdrop wants the world tile too.
         let backdrop_slot = (Slot { tile: HORIZON_BACKDROP_TILE, wrap: 0 }, HORIZON_BACKDROP_RULES);
-        self.want(&if flat { targets.iter().copied().chain([backdrop_slot]).collect() } else { targets.clone() });
+        let demanded = if flat { targets.iter().copied().chain([backdrop_slot]).collect() } else { targets.clone() };
+        let mut prefetch: Vec<T> = Vec::new();
+        if on_plane && !targets.is_empty() {
+            let cs = &view.presentation.camera_state;
+            let ppp = context.pixels_per_point.max(1.0);
+            let pred_cam = PredictorCamera {
+                center_mercator: cs.center_world_mercator,
+                zoom: cs.zoom,
+                bearing: cs.bearing,
+                pitch: cs.pitch,
+                width: f64::from(context.draw_width.max(1)) / ppp,
+                height: f64::from(context.draw_height.max(1)) / ppp,
+            };
+            let moving = self.last_pred_cam.is_some_and(|prev| {
+                (prev.center_mercator[0] - pred_cam.center_mercator[0]).abs() > 1e-9
+                    || (prev.center_mercator[1] - pred_cam.center_mercator[1]).abs() > 1e-9
+                    || (prev.zoom - pred_cam.zoom).abs() > 1e-6
+                    || (prev.bearing - pred_cam.bearing).abs() > 1e-6
+                    || (prev.pitch - pred_cam.pitch).abs() > 1e-6
+            });
+            self.last_pred_cam = Some(pred_cam);
+            let target_zoom = targets.iter().map(|(s, _)| s.tile.z).max().unwrap_or(0);
+            let visible_keys: Vec<(i32, i32, i32)> = targets.iter().map(|(s, _)| (s.tile.z, s.tile.x, s.tile.y)).collect();
+            if let Some(lead) = self.predictor.lead(pred_cam, moving, context.time_seconds * 1000.0, 1.0) {
+                prefetch = predicted_tiles(&visible_keys, lead, target_zoom, 16)
+                    .into_iter()
+                    .map(|(z, x, y)| T { z, x, y })
+                    .collect();
+            } else if self.loader.is_roomy() || targets.iter().all(|(s, _)| self.resident.contains_key(&key(s.tile))) {
+                prefetch = around_tiles(&visible_keys, pred_cam, target_zoom, 16)
+                    .into_iter()
+                    .map(|(z, x, y)| T { z, x, y })
+                    .collect();
+            }
+        }
+        self.want(&demanded, &prefetch);
         let resident: Vec<T> = self.resident.keys().map(|&(z, x, y)| T { z, x, y }).collect();
         let input = PlannerInput { targets: &targets, resident: &resident, backdrop_zoom: None, descendant_search_depth: i32::MAX, previous: &self.previous };
         let mut placements = match &mut self.relief {

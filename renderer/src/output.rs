@@ -80,6 +80,8 @@ pub struct Output {
     endure_post: Option<EndurePost>,
     endure_post_env: EndureEnvironmentConfig,
     endure_post_time: f32,
+    endure_light_camera: Option<[u8; crate::endure::ENDURE_LIGHT_CAMERA_BYTES as usize]>,
+    endure_lamp_instances: Vec<[f32; 8]>,
     target: Target,
     /// The pictures' format and the layout a frame leaves one in, and whether the world's edges are smooth.
     format: vk::Format,
@@ -122,6 +124,8 @@ impl Output {
             endure_post,
             endure_post_env: EndureEnvironmentConfig::default(),
             endure_post_time: 0.0,
+            endure_light_camera: None,
+            endure_lamp_instances: Vec::new(),
             target,
             format,
             left_in,
@@ -139,8 +143,8 @@ impl Output {
     fn passes(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, fxaa: bool, endure_post: bool, target: &Target) -> Result<(FramePass, Targets, Option<Fxaa>, Option<EndurePost>), VulkanError> {
         if endure_post {
             let post = EndurePost::new(device, format, left_in, target.size(), &target.views())?;
-            let pass = FramePass::new(device, format, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, smooth)?;
-            let targets = Targets::new(device, &pass, target.size(), target.turn(), &[post.scene().view()])?;
+            let pass = FramePass::new_with_sampled_depth(device, format, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, smooth, true)?;
+            let targets = Targets::new_with_sampled_depth(device, &pass, target.size(), target.turn(), &[post.scene().view()], true)?;
             return Ok((pass, targets, None, Some(post)));
         }
         if !fxaa {
@@ -175,10 +179,23 @@ impl Output {
         Ok(())
     }
 
-    /// Updates environment/time parameters consumed by `EndurePost` when active.
-    pub fn set_endure_post_params(&mut self, env: EndureEnvironmentConfig, time_seconds: f32) {
+    /// Updates environment/time/lamp-light parameters consumed by `EndurePost` when active.
+    pub fn set_endure_post_params(
+        &mut self,
+        env: EndureEnvironmentConfig,
+        time_seconds: f32,
+        light_camera: Option<&[u8; crate::endure::ENDURE_LIGHT_CAMERA_BYTES as usize]>,
+        lamp_instances: &[[f32; 8]],
+    ) {
         self.endure_post_env = env;
         self.endure_post_time = time_seconds;
+        self.endure_light_camera = light_camera.copied();
+        self.endure_lamp_instances.clear();
+        self.endure_lamp_instances.extend_from_slice(lamp_instances);
+    }
+
+    pub fn format(&self) -> vk::Format {
+        self.format
     }
 
     /// Whether the window is gone and another is waited for (`leave_window`).
@@ -266,7 +283,7 @@ impl Output {
         } else {
             views
         };
-        self.targets = Targets::new(&self.device, &self.pass, self.target.size(), self.target.turn(), &pictures)?;
+        self.targets = Targets::new_with_sampled_depth(&self.device, &self.pass, self.target.size(), self.target.turn(), &pictures, self.endure_post.is_some())?;
         Ok(())
     }
 
@@ -300,7 +317,16 @@ impl Output {
         let picture = Picture { pass: &self.pass, targets: &self.targets, index: if redirected { 0 } else { index }, clear_color, shadows };
         frame::draw(&self.device, &frame, &picture, &layers, context, subsystems);
         if let Some(post) = &self.endure_post {
-            post.draw(&self.device, &frame, index, &self.endure_post_env, self.endure_post_time);
+            post.draw(
+                &self.device,
+                &frame,
+                index,
+                &self.endure_post_env,
+                self.endure_post_time,
+                self.targets.scene_depth(),
+                self.endure_light_camera.as_ref(),
+                &self.endure_lamp_instances,
+            );
         } else if let Some(fxaa) = &self.fxaa {
             fxaa.draw(&self.device, &frame, index);
         }

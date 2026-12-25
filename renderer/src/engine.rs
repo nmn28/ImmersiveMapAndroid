@@ -1250,7 +1250,18 @@ impl MapEngine {
         if self.endure.is_none() {
             let casters = self.flat_tiles.share_casters();
             let replaced = self.flat_tiles.replaced_buildings();
-            let mut made = EndureWorldSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), casters, replaced)?;
+            let shadow_uniform = self.flat_tiles.shadow_uniform();
+            let initial_shadow_map = self.shadow_targets.map();
+            let mut made = EndureWorldSubsystem::new(
+                &self.device,
+                self.output.pass(),
+                self.shadow_targets.caster_pass(),
+                self.output.format(),
+                shadow_uniform,
+                initial_shadow_map,
+                casters,
+                replaced,
+            )?;
             made.set_environment(self.endure_env);
             self.endure = Some(made);
             self.sync_endure_post();
@@ -2871,8 +2882,11 @@ impl MapEngine {
             mountainousness: self.flat_tiles.terrain_surroundings().map_or(0.0, |surroundings| f64::from(surroundings.mountainousness)),
             for_buildings: false,
         };
-        let ground_fog = ground_fog::resolve(&fog_input);
+        let mut ground_fog = ground_fog::resolve(&fog_input);
         let building_fog = ground_fog::resolve(&GroundFogInput { for_buildings: true, ..fog_input });
+        if self.endure.is_some() {
+            ground_fog.start_softness[3] = f64::from(self.endure_env.night.clamp(0.0, 1.0));
+        }
         // The style's colours follow the planning zoom, and nothing of the surface.
         let palette = self.palette.resolve_frame(self.camera.planning_zoom());
         let base_colors = FrameBaseColors::resolve(&self.base_colors, self.camera.planning_zoom());
@@ -2924,6 +2938,12 @@ impl MapEngine {
             subsystems.push(tiles);
         }
         let has_endure = self.endure.is_some();
+        let (lamp_cam, lamp_insts) = if let Some(endure) = &self.endure {
+            let (cam, insts) = endure.lamp_lights_frame();
+            (cam.copied(), insts.to_vec())
+        } else {
+            (None, Vec::new())
+        };
         if let Some(endure) = &mut self.endure {
             subsystems.push(endure);
         }
@@ -2953,7 +2973,7 @@ impl MapEngine {
             subsystems.push(&mut self.coverage_grid);
         }
         if has_endure {
-            self.output.set_endure_post_params(self.endure_env, time_seconds as f32);
+            self.output.set_endure_post_params(self.endure_env, time_seconds as f32, lamp_cam.as_ref(), &lamp_insts);
         }
         let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &self.shadow_targets, &context, &mut subsystems)?;
         stats.tile_stats = self.flat_tiles.stats();
