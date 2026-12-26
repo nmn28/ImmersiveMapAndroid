@@ -2546,6 +2546,11 @@ impl ImmersiveMapEngine {
         self.engine().set_shadows_enabled(enabled);
     }
 
+    /// Enables or disables Data Saver mode (skips speculative around-tile prefetching; visible tiles unaffected).
+    pub fn set_save_data(&self, enabled: bool) {
+        self.engine().set_save_data(enabled);
+    }
+
     /// Whether directional shadow mapping is enabled.
     pub fn shadows_enabled(&self) -> bool {
         self.engine().shadows_enabled()

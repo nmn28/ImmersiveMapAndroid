@@ -21,6 +21,7 @@ use map_geo::projection::{latitude_from_normalized_world_y, world_units_per_mete
 
 use crate::frame::{FrameContext, RenderSubsystem};
 use crate::model_tiles::ModelTilesSubsystem;
+use crate::model_tiles::SharedModelTileReflection;
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::scene_models::math::Volume;
 use crate::tiles::buildings::{STANDING_DEPTH, STANDING_STENCIL};
@@ -429,6 +430,7 @@ pub struct EndureWorldSubsystem {
     reflection_targets: Option<ReflectionTargets>,
     water_reflection_active: bool,
     refl_drawn_keys: Vec<String>,
+    model_tile_reflection: SharedModelTileReflection,
     lamp_light_camera_bytes: Option<[u8; ENDURE_LIGHT_CAMERA_BYTES as usize]>,
     lamp_light_instances: Vec<[f32; 8]>,
     building_textures_bytes: u64,
@@ -454,17 +456,19 @@ pub struct EndureWorldSubsystem {
 }
 
 impl EndureWorldSubsystem {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &Arc<Device>,
         pass: &FramePass,
         caster_pass: &FramePass,
+        reflection_pass: FramePass,
         format: vk::Format,
         shadow_uniform: Buffer,
         initial_shadow_map: &Image,
         casters: SharedCasters,
         replaced: SharedReplacedBuildings,
+        model_tile_reflection: SharedModelTileReflection,
     ) -> Result<Self, VulkanError> {
-        let reflection_pass = FramePass::reflection(device, format)?;
         let camera_layout = GroupLayout::new(
             device,
             "endure building camera",
@@ -556,6 +560,7 @@ impl EndureWorldSubsystem {
             reflection_targets: None,
             water_reflection_active: false,
             refl_drawn_keys: Vec::new(),
+            model_tile_reflection,
             lamp_light_camera_bytes: None,
             lamp_light_instances: Vec::new(),
             building_textures_bytes: pal_b + fac_b,
@@ -1600,6 +1605,9 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 0,
                 &pack_building_camera(&plan.mirror_pv, plan.mirror_eye, meters_per_unit, &matrix::IDENTITY, [plan.clip_z_world, 1.0, 0.0, 0.0]),
             );
+            if let Some(refl) = self.model_tile_reflection.lock().expect("model tile reflection").as_mut() {
+                refl.prepare_frame(frame, &plan.mirror_pv, plan.mirror_eye, plan.clip_z_world, view.camera.eye, meters_per_unit, context.shadow_map)?;
+            }
             [
                 plan.strength,
                 plan.plane_z_world,
@@ -1607,6 +1615,9 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 1.0 / f64::from(context.draw_height.max(1)) as f32,
             ]
         } else {
+            if let Some(refl) = self.model_tile_reflection.lock().expect("model tile reflection").as_mut() {
+                refl.clear_prepared();
+            }
             self.water.bind_reflection_image(None)?;
             [0.0; 4]
         };
@@ -1809,6 +1820,9 @@ impl RenderSubsystem for EndureWorldSubsystem {
             }
         }
         self.kits.encode_reflection(&mut pass);
+        if let Some(refl) = self.model_tile_reflection.lock().expect("model tile reflection").as_ref() {
+            refl.encode(&mut pass);
+        }
     }
 
     fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, _context: &FrameContext) {

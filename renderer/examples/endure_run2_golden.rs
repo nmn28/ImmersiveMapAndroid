@@ -31,10 +31,301 @@ use map_renderer::endure::{
     ImmKitModuleInput, ImmKitV2Directory, KitTileRange, mercator_tile_size_meters, write_immkit_v2,
 };
 use map_renderer::{
-    GroundReliefEncoding, ImmersiveMapTerrainSource, MapEngine, MapSettings, TileArchiveLocation,
-    TileSettings,
+    EndureStylePreset, GroundReliefEncoding, ImmersiveMapTerrainSource, MapEngine, MapSettings,
+    TileArchiveLocation, TileSettings,
 };
+use map_style_file::endure_style_bytes;
 use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+struct GoldenLightingSpec {
+    #[serde(rename = "localHour")]
+    local_hour: f32,
+    #[serde(rename = "sunDir")]
+    sun_dir: [f32; 3],
+    #[serde(rename = "sunColor")]
+    sun_color: [f32; 3],
+    #[serde(rename = "sunIntensity")]
+    sun_intensity: f32,
+    #[serde(rename = "ambientColor")]
+    ambient_color: [f32; 3],
+    #[serde(rename = "ambientIntensity")]
+    ambient_intensity: f32,
+    night: f32,
+    dusk: f32,
+    #[serde(rename = "fogColor")]
+    fog_color: [f32; 3],
+    #[serde(rename = "fogNearM")]
+    fog_near_m: f32,
+    #[serde(rename = "fogFarM")]
+    fog_far_m: f32,
+    #[serde(rename = "skyColor")]
+    sky_color: [f32; 3],
+    #[serde(rename = "horizonColor")]
+    horizon_color: [f32; 3],
+    #[serde(rename = "bloomStrength")]
+    bloom_strength: f32,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenLightingPair {
+    day: GoldenLightingSpec,
+    night: GoldenLightingSpec,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenCameraSpec {
+    id: String,
+    lat: f64,
+    lon: f64,
+    zoom: f64,
+    #[serde(rename = "bearingDeg")]
+    bearing_deg: f64,
+    #[serde(rename = "pitchDeg")]
+    pitch_deg: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenCamerasFile {
+    width: u32,
+    height: u32,
+    lighting: GoldenLightingPair,
+    cameras: Vec<GoldenCameraSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenKitModuleManifest {
+    module_key: String,
+    palette_id: String,
+    vertex_count: u32,
+    std_index_count: u32,
+    night_index_count: u32,
+    codec: u32,
+    chunk_file: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenKitRangeManifest {
+    module_key: String,
+    first_instance: u32,
+    instance_count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenBuildingTileManifest {
+    key: String,
+    tile_lat: f64,
+    tile_lng: f64,
+    vertices_file: String,
+    opaque_indices_file: String,
+    contact_indices_file: String,
+    anchors_file: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenWaterTileManifest {
+    key: String,
+    tile_lat: f64,
+    tile_lng: f64,
+    vertices_file: String,
+    indices_file: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenKitTileManifest {
+    tile_key: String,
+    tile_lat: f64,
+    tile_lng: f64,
+    instances_file: String,
+    ranges: Vec<GoldenKitRangeManifest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenPreparedSceneManifest {
+    tiles: Vec<(u8, u32, u32)>,
+    kit_modules: Vec<GoldenKitModuleManifest>,
+    building_tiles_day: Vec<GoldenBuildingTileManifest>,
+    building_tiles_night: Vec<GoldenBuildingTileManifest>,
+    water_tiles: Vec<GoldenWaterTileManifest>,
+    kit_tiles: Vec<GoldenKitTileManifest>,
+}
+
+fn make_golden_env(spec: &GoldenLightingSpec) -> EndureEnvironmentConfig {
+    EndureEnvironmentConfig {
+        sun_dir: spec.sun_dir,
+        night: spec.night,
+        sun_color: [
+            spec.sun_color[0] * spec.sun_intensity,
+            spec.sun_color[1] * spec.sun_intensity,
+            spec.sun_color[2] * spec.sun_intensity,
+        ],
+        dusk: spec.dusk,
+        ambient_color: [
+            spec.ambient_color[0] * spec.ambient_intensity,
+            spec.ambient_color[1] * spec.ambient_intensity,
+            spec.ambient_color[2] * spec.ambient_intensity,
+        ],
+        local_hour: spec.local_hour,
+        fog_color: spec.fog_color,
+        fog_near_m: spec.fog_near_m,
+        fog_far_m: spec.fog_far_m,
+        bloom_strength: spec.bloom_strength,
+        ssao_strength: 0.35,
+        sky_color: spec.sky_color,
+        horizon_color: spec.horizon_color,
+        ..Default::default()
+    }
+}
+
+fn run_golden_cameras_mode(
+    cameras_path: &Path,
+    bundle_dir: &Path,
+    base_url: &str,
+    palette_path: &Path,
+    pack_palette_path: &Path,
+    facade_path: &Path,
+    models_url_opt: Option<&str>,
+    out_dir: &Path,
+) {
+    let cameras: GoldenCamerasFile =
+        serde_json::from_str(&fs::read_to_string(cameras_path).expect("read cameras.json"))
+            .expect("parse cameras.json");
+    let scene: GoldenPreparedSceneManifest = serde_json::from_str(
+        &fs::read_to_string(bundle_dir.join("scene_manifest.json")).expect("read scene_manifest.json"),
+    )
+    .expect("parse scene_manifest.json");
+
+    let (pal_rgba, pal_w, pal_h) = decode_png_rgba(palette_path);
+    let (pack_rgba, pack_w, pack_h) = decode_png_rgba(pack_palette_path);
+    let (fac_rgba, fac_w, fac_h) = decode_png_rgba(facade_path);
+
+    let tiles = TileSettings {
+        loader_threads: Some(4),
+        ..TileSettings::new(None).with_overview(Arc::from(map_assets::OVERVIEW.bytes))
+    };
+
+    let mut settings = MapSettings::from_style_file(&endure_style_bytes(EndureStylePreset::Light), "en")
+        .expect("EndureStylePreset::Light");
+    settings.tile_source = TileArchiveLocation::Addresses {
+        template: format!("{base_url}/planet/{{z}}/{{x}}/{{y}}.mvt"),
+        max_zoom: 15,
+    };
+    settings.building_tiles.source = None;
+    settings.ground_relief.is_enabled = true;
+    settings.ground_relief.source = ImmersiveMapTerrainSource {
+        tile_url_template: format!("{base_url}/terrarium/{{z}}/{{x}}/{{y}}.png"),
+        encoding: GroundReliefEncoding::Terrarium,
+        credit: None,
+    };
+    settings.scene.trees.is_enabled = false;
+    settings.scene.extrusion.rise_seconds = 0.0;
+    let model_url = models_url_opt
+        .map(|s| s.to_owned())
+        .unwrap_or_else(|| format!("{base_url}/models.pmtiles"));
+    settings.model_archive.archive_url = Some(model_url.clone());
+
+    let mut engine = MapEngine::offscreen(cameras.width, cameras.height, &tiles, &settings)
+        .expect("Vulkan offscreen MapEngine");
+    println!("GPU_REPORT_HEAD: {}", engine.gpu_report().lines().next().unwrap_or("unknown"));
+    engine.set_model_archive_url(Some(model_url));
+    engine.set_shadows_enabled(true);
+    engine.set_procedural_building_textures(&pal_rgba, pal_w, pal_h, &fac_rgba, fac_w, fac_h).expect("textures");
+    engine.set_kit_palette_rgba("pack".to_owned(), &pack_rgba, pack_w, pack_h).expect("kit palette");
+
+    let mut registered = 0usize;
+    for m in &scene.kit_modules {
+        let chunk = fs::read(bundle_dir.join(&m.chunk_file)).expect("read kit chunk");
+        if engine
+            .register_kit_module_immkit_v2_chunk(
+                m.module_key.clone(),
+                m.palette_id.clone(),
+                m.vertex_count,
+                m.std_index_count,
+                m.night_index_count,
+                m.codec,
+                &chunk,
+            )
+            .is_ok()
+        {
+            registered += 1;
+        }
+    }
+    eprintln!("[android-vulkan] registered {registered}/{} kit modules", scene.kit_modules.len());
+
+    for w in &scene.water_tiles {
+        let verts = read_f32_le(&bundle_dir.join(&w.vertices_file));
+        let idxs = read_u32_le(&bundle_dir.join(&w.indices_file));
+        engine.upsert_ground_water_tile(w.key.clone(), w.tile_lat, w.tile_lng, &verts, &idxs).expect("water tile");
+    }
+    for k in &scene.kit_tiles {
+        let insts = read_f32_le(&bundle_dir.join(&k.instances_file));
+        let ranges: Vec<KitTileRange> = k
+            .ranges
+            .iter()
+            .map(|r| KitTileRange {
+                module_key: r.module_key.clone(),
+                first_instance: r.first_instance,
+                instance_count: r.instance_count,
+            })
+            .collect();
+        engine.upsert_kit_tile_instances(k.tile_key.clone(), k.tile_lat, k.tile_lng, &insts, ranges, Vec::new()).expect("kit tile");
+    }
+    let covered: Vec<(i32, i32, i32)> = scene.tiles.iter().map(|&(z, x, y)| (i32::from(z), x as i32, y as i32)).collect();
+    engine.set_procedural_covered_tiles(covered);
+
+    let budget = 256 * 1024 * 1024;
+    let passes: [(&str, EndureStylePreset, &GoldenLightingSpec, &[GoldenBuildingTileManifest]); 2] = [
+        ("day", EndureStylePreset::Light, &cameras.lighting.day, &scene.building_tiles_day),
+        ("night", EndureStylePreset::Dark, &cameras.lighting.night, &scene.building_tiles_night),
+    ];
+
+    for (tod, preset, light, bldg_tiles) in passes {
+        engine.set_endure_style_preset(preset);
+        engine.set_endure_environment(make_golden_env(light));
+        for b in bldg_tiles {
+            let verts = read_f32_le(&bundle_dir.join(&b.vertices_file));
+            let opaque = read_u32_le(&bundle_dir.join(&b.opaque_indices_file));
+            let contact = read_u32_le(&bundle_dir.join(&b.contact_indices_file));
+            let anchors = read_f32_le(&bundle_dir.join(&b.anchors_file));
+            engine
+                .try_upsert_procedural_building_tile_with_spans(
+                    b.key.clone(),
+                    b.tile_lat,
+                    b.tile_lng,
+                    &verts,
+                    &opaque,
+                    &contact,
+                    &anchors,
+                    Vec::new(),
+                    budget,
+                )
+                .expect("bldg tile");
+        }
+        for cam in &cameras.cameras {
+            let label = format!("{}_{}", cam.id, tod);
+            let t0 = Instant::now();
+            engine
+                .set_camera_position(
+                    cam.lat,
+                    cam.lon,
+                    cam.zoom,
+                    cam.bearing_deg.to_radians(),
+                    cam.pitch_deg.to_radians(),
+                )
+                .expect("set_camera_position");
+            let px = settle_render(&mut engine, false, &label);
+            save_png_rgba(&out_dir.join(format!("{label}.png")), cameras.width, cameras.height, &px);
+            eprintln!(
+                "[android-vulkan] rendered {} ({}x{}) in {:.2}s complaints={}",
+                label,
+                cameras.width,
+                cameras.height,
+                t0.elapsed().as_secs_f64(),
+                engine.device().complaints(),
+            );
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct SpanJson {
@@ -432,6 +723,26 @@ fn main() {
     let opt = |flag: &str| -> Option<String> { args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned() };
     let out_dir = PathBuf::from(opt("--out-dir").expect("--out-dir required"));
     fs::create_dir_all(&out_dir).expect("create out_dir");
+
+    if let Some(cameras_path) = opt("--cameras") {
+        let bundle_dir = PathBuf::from(opt("--bundle-dir").expect("--bundle-dir required with --cameras"));
+        let base_url = opt("--base-url").expect("--base-url required with --cameras");
+        let palette_path = PathBuf::from(opt("--palette").expect("--palette required"));
+        let pack_palette_path = PathBuf::from(opt("--pack-palette").expect("--pack-palette required"));
+        let facade_path = PathBuf::from(opt("--facade-atlas").or_else(|| opt("--facade")).expect("--facade-atlas required"));
+        let models_url = opt("--models-url");
+        run_golden_cameras_mode(
+            Path::new(&cameras_path),
+            &bundle_dir,
+            &base_url,
+            &palette_path,
+            &pack_palette_path,
+            &facade_path,
+            models_url.as_deref(),
+            &out_dir,
+        );
+        return;
+    }
 
     let models_pmtiles = opt("--models-pmtiles");
     let landmarks_pmtiles = opt("--landmarks-pmtiles");

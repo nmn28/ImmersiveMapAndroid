@@ -54,7 +54,7 @@ use crate::tiles::archive::Archive;
 use crate::tiles::buildings::{ExtrusionRise, STANDING_DEPTH, STANDING_STENCIL, SharedStanding};
 use crate::tiles::hidden_buildings::{ArchiveModelFootprint, SharedReplacedBuildings};
 use crate::tiles::pipelines::{globe_shader, stencil};
-use crate::tiles::subsystem::{SharedCasters, SharedGroup};
+use crate::tiles::subsystem::{SharedCasters, SharedGroup, StandingResources};
 use crate::versioned_tiles::source::{TileBytes, VersionedTileSource, is_addressed_template};
 use crate::versioned_tiles::store::{Fetched, Loaded, VersionedTileStore};
 use crate::versioned_tiles::{Kind, share_ground};
@@ -389,7 +389,15 @@ struct Pipelines {
 }
 
 impl Pipelines {
-    fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, standing_frame: &GroupLayout, draws: &GroupLayout, material: &GroupLayout) -> Result<Pipelines, VulkanError> {
+    fn new(
+        device: &Arc<Device>,
+        pass: &FramePass,
+        caster_pass: &FramePass,
+        reflection_pass: &FramePass,
+        standing_frame: &GroupLayout,
+        draws: &GroupLayout,
+        material: &GroupLayout,
+    ) -> Result<(Pipelines, Pipeline), VulkanError> {
         let shader = Shader::new("model tiles", &globe_shader(SHADER, device.capabilities.clip_distances))?;
         let nothing = GroupLayout::new(device, "nothing", &[])?;
         let stride = ModelTileContents::VERTEX_STRIDE as u32;
@@ -433,8 +441,163 @@ impl Pipelines {
             caster_pass,
             &PipelineDescription { name: "model tile casters", vertex: "modelTileShadowVertex", fragment: "", groups: &[&nothing, draws], buffers: &[positions], cull: Cull::None, stencil: None, color: Color::Kept, ..standing },
         )?;
+        let reflection = Pipeline::new(
+            device,
+            reflection_pass,
+            &PipelineDescription {
+                name: "model tiles reflection",
+                constants: &[("kModelTileClipsBelowGround", 1.0)],
+                cull: Cull::None,
+                stencil: None,
+                ..standing
+            },
+        )?;
         let mut next = || world.next().expect("two pipelines");
-        Ok(Pipelines { standing: next(), rising: next(), caster })
+        Ok((Pipelines { standing: next(), rising: next(), caster }, reflection))
+    }
+}
+
+/// Candidate drawn model tile handed to the water planar reflection drawer.
+pub struct ModelTileReflectionCandidate {
+    mesh: Arc<ModelTileMesh>,
+    model: Mat4,
+    center_xy: [f64; 2],
+    is_landmark: bool,
+    night_factor: f32,
+    landmark_uplight: f32,
+    model_seed: u32,
+    tile_origin_and_scale: [f32; 4],
+}
+
+/// Shared state drawing archive model tiles into Endure's half-res water planar reflection pass.
+/// Zero GPU work when water reflection is inactive.
+pub struct ModelTileReflectionState {
+    device: Arc<Device>,
+    pipeline: Pipeline,
+    standing_res: StandingResources,
+    camera_buffer: Buffer,
+    standing_group: Group,
+    shadow_map_raw: vk::Image,
+    draws_layout: GroupLayout,
+    draws: Buffer,
+    draws_group: Group,
+    candidates: Vec<ModelTileReflectionCandidate>,
+    prepared: Vec<(Arc<ModelTileMesh>, u32, bool)>,
+    records: Vec<u8>,
+}
+
+/// Shared handle connecting `ModelTilesSubsystem` (producer) and `EndureWorldSubsystem` (reflection pass consumer).
+pub type SharedModelTileReflection = Arc<Mutex<Option<ModelTileReflectionState>>>;
+
+impl ModelTileReflectionState {
+    fn new(
+        device: &Arc<Device>,
+        pipeline: Pipeline,
+        standing_res: StandingResources,
+        initial_shadow_map: &Image,
+        draws_layout: GroupLayout,
+    ) -> Result<Self, VulkanError> {
+        let camera_buffer = Buffer::per_frame(device, "model tile refl camera", vk::BufferUsageFlags::UNIFORM_BUFFER, 80)?;
+        let standing_group = standing_res.make_group(&camera_buffer, initial_shadow_map, "model tile refl standing")?;
+        let (draws, draws_group) = draws_of(device, &draws_layout, 16)?;
+        Ok(Self {
+            device: device.clone(),
+            pipeline,
+            standing_res,
+            camera_buffer,
+            standing_group,
+            shadow_map_raw: initial_shadow_map.raw(),
+            draws_layout,
+            draws,
+            draws_group,
+            candidates: Vec::new(),
+            prepared: Vec::new(),
+            records: Vec::new(),
+        })
+    }
+
+    pub fn clear_prepared(&mut self) {
+        self.prepared.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_frame(
+        &mut self,
+        frame: &Frame,
+        mirror_pv: &[f32; 16],
+        mirror_eye: [f64; 3],
+        clip_z_world: f32,
+        camera_eye: [f64; 3],
+        meters_per_unit: f32,
+        shadow_map: &Image,
+    ) -> Result<(), VulkanError> {
+        self.prepared.clear();
+        self.records.clear();
+        if self.candidates.is_empty() {
+            return Ok(());
+        }
+        for cand in &self.candidates {
+            let dist_m = (cand.center_xy[0] - camera_eye[0]).hypot(cand.center_xy[1] - camera_eye[1]) * f64::from(meters_per_unit);
+            if dist_m > 3200.0 {
+                continue;
+            }
+            let record = (self.records.len() / DRAW_BYTES) as u32;
+            push_record(
+                &mut self.records,
+                &cand.model,
+                0.0,
+                cand.night_factor,
+                cand.landmark_uplight,
+                cand.is_landmark,
+                clip_z_world,
+                cand.model_seed,
+                cand.tile_origin_and_scale,
+            );
+            self.prepared.push((cand.mesh.clone(), record, cand.is_landmark));
+        }
+        if self.prepared.is_empty() {
+            return Ok(());
+        }
+        if shadow_map.raw() != self.shadow_map_raw {
+            self.standing_group = self.standing_res.make_group(&self.camera_buffer, shadow_map, "model tile refl standing")?;
+            self.shadow_map_raw = shadow_map.raw();
+        }
+        let mut cam_bytes = [0u8; 80];
+        for (i, v) in mirror_pv.iter().enumerate() {
+            cam_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        cam_bytes[64..68].copy_from_slice(&(mirror_eye[0] as f32).to_le_bytes());
+        cam_bytes[68..72].copy_from_slice(&(mirror_eye[1] as f32).to_le_bytes());
+        cam_bytes[72..76].copy_from_slice(&(mirror_eye[2] as f32).to_le_bytes());
+        cam_bytes[76..80].copy_from_slice(&0.0f32.to_le_bytes());
+        frame.write(&self.camera_buffer, 0, &cam_bytes);
+
+        if self.records.len() as u64 > self.draws.size() {
+            (self.draws, self.draws_group) = draws_of(&self.device, &self.draws_layout, (self.records.len() / DRAW_BYTES).next_power_of_two())?;
+        }
+        frame.write(&self.draws, 0, &self.records);
+        Ok(())
+    }
+
+    pub fn encode(&self, pass: &mut Pass<'_>) {
+        if self.prepared.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_group(0, &self.standing_group);
+        pass.set_group(1, &self.draws_group);
+        for (mesh, record, is_landmark) in &self.prepared {
+            let ranges = if *is_landmark { &mesh.landmark_index_ranges } else { &mesh.regular_index_ranges };
+            if ranges.is_empty() {
+                continue;
+            }
+            pass.set_group(2, &mesh.material);
+            pass.set_vertex_buffer(0, &mesh.vertices, 0);
+            pass.set_index_buffer(&mesh.indices, 0, vk::IndexType::UINT32);
+            for range in ranges {
+                pass.draw_indexed(range.clone(), 0, *record..*record + 1);
+            }
+        }
     }
 }
 
@@ -577,6 +740,7 @@ pub struct ModelTilesSubsystem {
     items: Vec<Item>,
     last_drawn_tiles: Vec<DrawnModelTilePlacement>,
     caster_items: [Vec<(Arc<ModelTileMesh>, u32, bool)>; 2],
+    shared_reflection: SharedModelTileReflection,
     stats: ModelTileStats,
 }
 
@@ -592,7 +756,11 @@ impl ModelTilesSubsystem {
         device: &Arc<Device>,
         pass: &FramePass,
         caster_pass: &FramePass,
+        reflection_pass: &FramePass,
         standing: (GroupLayout, SharedGroup),
+        standing_res: StandingResources,
+        initial_shadow_map: &Image,
+        shared_reflection: SharedModelTileReflection,
         casters: SharedCasters,
         drawn_models: SharedDrawnModels,
         standing_buildings: SharedStanding,
@@ -604,8 +772,10 @@ impl ModelTilesSubsystem {
     ) -> Result<ModelTilesSubsystem, VulkanError> {
         let draws_layout = GroupLayout::new(device, "model tile draws", &[Binding::Storage])?;
         let material_layout = GroupLayout::new(device, "model tile textures", &[Binding::Image, Binding::Sampler])?;
-        let pipelines = Pipelines::new(device, pass, caster_pass, &standing.0, &draws_layout, &material_layout)?;
+        let (pipelines, p_reflection) = Pipelines::new(device, pass, caster_pass, reflection_pass, &standing.0, &draws_layout, &material_layout)?;
         let (draws, draws_group) = draws_of(device, &draws_layout, 32)?;
+        let refl_state = ModelTileReflectionState::new(device, p_reflection, standing_res, initial_shadow_map, draws_layout.clone())?;
+        *shared_reflection.lock().expect("model tile reflection") = Some(refl_state);
         let mut subsystem = ModelTilesSubsystem {
             device: device.clone(),
             pipelines,
@@ -646,6 +816,7 @@ impl ModelTilesSubsystem {
             items: Vec::new(),
             last_drawn_tiles: Vec::new(),
             caster_items: [Vec::new(), Vec::new()],
+            shared_reflection,
             stats: ModelTileStats::default(),
         };
         subsystem.remake_store();
@@ -1014,6 +1185,7 @@ impl ModelTilesSubsystem {
         // A drawn tile, in view or not, names its models. A tile not yet in names nothing, and the buildings stand.
         let mut drawn_models: BTreeSet<String> = BTreeSet::new();
         let mut replaced_by_zoom: BTreeMap<i32, BTreeSet<u64>> = BTreeMap::new();
+        let mut refl_candidates: Vec<ModelTileReflectionCandidate> = Vec::new();
         let mut model_footprints: Vec<ArchiveModelFootprint> = Vec::new();
         let mut named_full = HashSet::new();
         let mut named_landmark = HashSet::new();
@@ -1119,12 +1291,35 @@ impl ModelTilesSubsystem {
                 let record = (self.records.len() / DRAW_BYTES) as u32;
                 push_record(&mut self.records, &model, depth_bias, night_factor, 0.0, false, ground_z, model_seed, tile_origin_and_scale);
                 self.items.push(Item { mesh: mesh.clone(), record, is_rising, is_landmark: false });
+                refl_candidates.push(ModelTileReflectionCandidate {
+                    mesh: mesh.clone(),
+                    model,
+                    center_xy: [center[0], center[1]],
+                    is_landmark: false,
+                    night_factor,
+                    landmark_uplight: 0.0,
+                    model_seed,
+                    tile_origin_and_scale,
+                });
             }
             if has_landmark {
                 let record = (self.records.len() / DRAW_BYTES) as u32;
                 push_record(&mut self.records, &model, depth_bias, night_factor, landmark_uplight, true, ground_z, model_seed, tile_origin_and_scale);
                 self.items.push(Item { mesh: mesh.clone(), record, is_rising, is_landmark: true });
+                refl_candidates.push(ModelTileReflectionCandidate {
+                    mesh: mesh.clone(),
+                    model,
+                    center_xy: [center[0], center[1]],
+                    is_landmark: true,
+                    night_factor,
+                    landmark_uplight,
+                    model_seed,
+                    tile_origin_and_scale,
+                });
             }
+        }
+        if let Some(refl) = self.shared_reflection.lock().expect("model tile reflection").as_mut() {
+            refl.candidates = refl_candidates;
         }
         self.stats.drawn = self.items.len();
         let mut casters = self.casters.lock().expect("the model tiles' casters");

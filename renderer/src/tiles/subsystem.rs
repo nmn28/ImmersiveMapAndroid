@@ -329,6 +329,37 @@ type CasterMapContents = (u64, u64);
 
 pub type SharedGroup = Arc<Mutex<Group>>;
 
+/// Cloneable GPU resources needed to build a standing-frame descriptor group with a custom camera buffer
+/// (e.g. mirrored planar water reflection for archive model tiles).
+#[derive(Clone)]
+pub struct StandingResources {
+    pub layout: GroupLayout,
+    pub building_fog: Buffer,
+    pub shadow_uniform: Buffer,
+    pub shadow_sampler: Sampler,
+    pub tree_frame: Buffer,
+    pub palette: Buffer,
+}
+
+impl StandingResources {
+    pub fn make_group(&self, camera_buffer: &Buffer, shadow_map: &Image, name: &str) -> Result<Group, VulkanError> {
+        Group::new(
+            &self.layout,
+            name,
+            &[
+                Resource::Buffer(camera_buffer),
+                Resource::Buffer(&self.building_fog),
+                Resource::Buffer(&self.shadow_uniform),
+                Resource::Image(shadow_map),
+                Resource::Sampler(&self.shadow_sampler),
+                Resource::Buffer(&self.tree_frame),
+                Resource::Nothing,
+                Resource::Buffer(&self.palette),
+            ],
+        )
+    }
+}
+
 /// What stands on the plane beside the tiles' buildings and casts into the
 /// light's windows, the scene models and the model tiles: written by its
 /// subsystem, which updates before the tiles, and read by them, whose the
@@ -628,6 +659,8 @@ pub struct FlatTilesSubsystem {
     roads_start: usize,
     predictor: Predictor,
     last_pred_cam: Option<PredictorCamera>,
+    /// Data Saver / Low Data Mode: skips speculative around-tile prefetching (visible tiles unaffected).
+    save_data: bool,
     stats: TileStats,
 }
 
@@ -781,6 +814,23 @@ impl FlatTilesSubsystem {
     /// the buildings are. The group is made again when the shadows' images are others.
     pub fn standing_bindings(&self) -> (GroupLayout, SharedGroup) {
         (self.standing_layout.clone(), self.shared_standing_group.clone())
+    }
+
+    /// Cloneable standing-frame resources for building a mirrored-camera group in the reflection pass.
+    pub fn standing_resources(&self) -> StandingResources {
+        StandingResources {
+            layout: self.standing_layout.clone(),
+            building_fog: self.building_fog_buffer.clone(),
+            shadow_uniform: self.shadow_buffer.clone(),
+            shadow_sampler: self.samplers.1.clone(),
+            tree_frame: self.tree_frame_buffer.clone(),
+            palette: self.palette_buffer.clone(),
+        }
+    }
+
+    /// Enables or disables Data Saver mode (skips speculative around-tile prefetching; visible tiles unaffected).
+    pub fn set_save_data(&mut self, enabled: bool) {
+        self.save_data = enabled;
     }
 
     /// Where the model tiles name their drawn models: the frame's buildings
@@ -1018,6 +1068,7 @@ impl FlatTilesSubsystem {
             roads_start: 0,
             predictor: Predictor::new(),
             last_pred_cam: None,
+            save_data: false,
             stats: TileStats::default(),
         };
         let (frame, standing) = subsystem.frame_groups(shadows.map(), shadows.mask())?;
@@ -2580,7 +2631,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
                     .into_iter()
                     .map(|(z, x, y)| T { z, x, y })
                     .collect();
-            } else if self.loader.is_roomy() || targets.iter().all(|(s, _)| self.resident.contains_key(&key(s.tile))) {
+            } else if !self.save_data && (self.loader.is_roomy() || targets.iter().all(|(s, _)| self.resident.contains_key(&key(s.tile)))) {
                 prefetch = around_tiles(&visible_keys, pred_cam, target_zoom, 16)
                     .into_iter()
                     .map(|(z, x, y)| T { z, x, y })

@@ -37,7 +37,7 @@ use super::geometry::{
     BuildingSpanBounds, EndureReliefFrame, SharedPropTexKey, TILE_PROP_MAXIMUM_PER_TILE,
     build_endure_tree_suppression, building_spans_hit_expanded, compute_building_span_bounds,
     compute_rgba_content_key, compute_vertex_aabb, compute_vertex_horizontal_radius_xy,
-    flat_world_to_geo, geo_to_flat_world_relief, instance_tile_local_matrix,
+    flat_world_to_geo, geo_to_flat_world, geo_to_flat_world_relief, instance_tile_local_matrix,
     instance_world_matrix_with_ground, is_endure_foliage_asset_id, is_endure_tree_asset_id,
     is_low_groundcover_asset_id, kit_density_share, kit_thinned_count, mercator_tile_size_meters,
     parse_endure_tile_key, parse_tile_prop_key, partition_and_sort_tile_quarters,
@@ -2421,6 +2421,10 @@ impl EndureKitsRenderer {
             }
             for (idx, inst) in batch.inputs.iter().enumerate() {
                 if out.len() >= max_lights { return; }
+                let (wpos, _) = geo_to_flat_world(inst.lng, inst.lat, 0.0, flat);
+                if (wpos[0] - eye[0]).hypot(wpos[1] - eye[1]) * f64::from(meters_per_unit) > max_dist_m {
+                    continue;
+                }
                 let ground_m = batch.cached_ground_m.get(idx).copied().flatten();
                 let (m, _, _) = instance_world_matrix_with_ground(inst, ground_m, flat, relief);
                 let lat_rad = inst.lat.to_radians();

@@ -73,7 +73,7 @@ use crate::endure::{
     EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D, EndureReliefFrame,
     EndureVector2DHit, EndureWeatherConfig, EndureWorldSubsystem, KitTileRange, SurfaceProjection,
 };
-use crate::model_tiles::{LANDMARK_MINIMUM_ZOOM, ModelTileStats, ModelTilesSubsystem};
+use crate::model_tiles::{LANDMARK_MINIMUM_ZOOM, ModelTileStats, ModelTilesSubsystem, SharedModelTileReflection};
 use crate::scene_models::{
     DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit,
     SceneModelLocalBounds, SceneModelsSubsystem, SkinnedSceneModelsSubsystem,
@@ -416,6 +416,9 @@ pub struct MapEngine {
     model_archive: crate::settings::ModelArchiveSettings,
     landmark_archive_url: Option<String>,
     model_cache: (Option<std::path::PathBuf>, bool),
+    /// Shared half-res planar water reflection render pass & archive model-tile reflection drawer.
+    reflection_pass: crate::vulkan::passes::FramePass,
+    shared_model_tile_reflection: SharedModelTileReflection,
     /// Endure world subsystem (procedural buildings, kits, props, water, weather, overlays, picking).
     endure: Option<EndureWorldSubsystem>,
     endure_env: EndureEnvironmentConfig,
@@ -677,6 +680,8 @@ impl MapEngine {
             }
         }
         let ground_shadow_mask = GroundShadowMaskSubsystem::new(&device, &shadow_targets, flat_tiles.shadow_uniform())?;
+        let reflection_pass = crate::vulkan::passes::FramePass::reflection(&device, output.format())?;
+        let shared_model_tile_reflection: SharedModelTileReflection = Arc::new(std::sync::Mutex::new(None));
         // Every pipeline is made by now: the next launch takes them from the file.
         device.save_pipelines();
         let mut camera = CameraStateController::new(settings.camera);
@@ -711,6 +716,8 @@ impl MapEngine {
             model_archive: settings.model_archive.clone(),
             landmark_archive_url: None,
             model_cache: (tiles.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch),
+            reflection_pass,
+            shared_model_tile_reflection,
             endure: None,
             endure_env: EndureEnvironmentConfig::default(),
             tile_maker,
@@ -1221,7 +1228,11 @@ impl MapEngine {
             &self.device,
             self.output.pass(),
             self.shadow_targets.caster_pass(),
+            &self.reflection_pass,
             self.flat_tiles.standing_bindings(),
+            self.flat_tiles.standing_resources(),
+            self.shadow_targets.map(),
+            self.shared_model_tile_reflection.clone(),
             casters,
             self.flat_tiles.drawn_models(),
             self.flat_tiles.standing_buildings(),
@@ -1256,11 +1267,13 @@ impl MapEngine {
                 &self.device,
                 self.output.pass(),
                 self.shadow_targets.caster_pass(),
+                self.reflection_pass.clone(),
                 self.output.format(),
                 shadow_uniform,
                 initial_shadow_map,
                 casters,
                 replaced,
+                self.shared_model_tile_reflection.clone(),
             )?;
             made.set_environment(self.endure_env);
             self.endure = Some(made);
@@ -1897,6 +1910,11 @@ impl MapEngine {
         if let Err(error) = self.flat_tiles.set_ground_relief(self.output.pass(), &self.map_settings) {
             log::error!("set_ground_relief_enabled failed: {error}");
         }
+    }
+
+    /// Enables or disables Data Saver mode (skips speculative around-tile prefetching; visible tiles unaffected).
+    pub fn set_save_data(&mut self, enabled: bool) {
+        self.flat_tiles.set_save_data(enabled);
     }
 
     /// Bilinearly samples terrain elevation in metres at `(lng, lat)` from resident ground relief tiles.

@@ -1317,9 +1317,23 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      * the view starts listening and when the network changes, where the engine has nothing
      * waiting and says so.
      */
+    private fun isDataSaverEnabled(): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        return cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+    }
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            render.post { if (engine?.networkReturned() == true) requestFrame() }
+            val saveData = isDataSaverEnabled()
+            render.post {
+                engine?.setSaveData(saveData)
+                if (engine?.networkReturned() == true) requestFrame()
+            }
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: android.net.NetworkCapabilities) {
+            val saveData = isDataSaverEnabled()
+            render.post { engine?.setSaveData(saveData) }
         }
     }
     private var listensToNetwork = false
@@ -1579,6 +1593,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         hiddenBuildingIds?.let { made.setHiddenBuildingIds(it) }
         proceduralCoveredTiles?.let { made.setProceduralCoveredTiles(it) }
         shadowsEnabledOverride?.let { made.setShadowsEnabled(it) }
+        made.setSaveData(isDataSaverEnabled())
         endureEnvironment?.let { made.setEndureEnvironment(it) }
         buildingTextures?.let { tex ->
             made.setProceduralBuildingTextures(
